@@ -1,18 +1,17 @@
-/* aap_snap.h — draw an object (and everything under it) into an RGB565 picture, off screen.
+/* aap_snap.h: draws an object (and everything under it) off screen into a compressed picture (aap_picture.h).
  *
- * This is LVGL's own snapshot routine (src/draw/snapshot/lv_snapshot.c, MIT), trimmed to what the page
- * needs and vendored here because the device's shared LVGL archive is built with LV_USE_SNAPSHOT 0, and
- * changing that shared build for one app is not worth it. */
+ * The drawing is LVGL's own snapshot routine (src/draw/snapshot/lv_snapshot.c, MIT), a strip at a time, vendored here
+ * because the device's shared LVGL archive is built with LV_USE_SNAPSHOT 0. */
 #ifndef AAP_SNAP_H
 #define AAP_SNAP_H
 
 #include "lvgl/lvgl.h"
+#include "aap_picture.h"
 
-/* A picture buffer big enough for `obj` as it is now (w x h at RGB565). NULL: out of memory. */
-lv_draw_buf_t *aap_snap_create(lv_obj_t *obj);
-
-/* Draw `obj` into `buf` (reshaped to the object's current size; it must not be larger than the buffer
- * was created for). The object may be partly or wholly off screen. */
-lv_result_t aap_snap_take(lv_obj_t *obj, lv_draw_buf_t *buf);
+/* Starts a new picture of `obj`, which may be partly or wholly off screen. */
+void aap_snap_begin(lv_obj_t *obj);
+/* Draws the next strip: 0 = more to do, 1 = complete, -1 = no room. The object must not change in between. */
+int aap_snap_step(void);
+const aap_picture_t *aap_snap_picture(void);
 
 #endif

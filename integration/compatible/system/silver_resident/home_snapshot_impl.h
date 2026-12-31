@@ -11,5 +11,7 @@ int hb_home_plist_probes_install(void);
 int hb_home_snapshot_validate_id(uint32_t snapshot_id);
 int hb_home_snapshot_restore_now(uint32_t snapshot_id);
 void hb_home_apply_pending_snapshot(void);
+void hb_home_set_hidden(const char *id);    /* installed, but wanted off the Home Screen; 0 = none */
+int hb_home_remove_icon(const char *id);    /* the same, on a running Home Screen */
 
 #endif

@@ -93,6 +93,8 @@ typedef struct {
 #define PREF_EAR_DETECT   (1u << 0)  /* pause when an AirPod is taken out, resume when it is back */
 #define PREF_AUTO_CONNECT (1u << 1)  /* pressing play connects the AirPods even if another device used them last;
                                       * clear: only if this iPod was the last to use them */
+#define PREF_HOME_HIDDEN  (1u << 2)  /* the AirPods app has no icon on the Home Screen                  */
+#define PREF_HOME_SWITCH  (1u << 30) /* set by a resident that can take the icon away and bring it back */
 #define PREF_AVAILABLE    (1u << 31) /* set by a resident that has these settings                */
 
 /* control ids (09 00 id value ...) */

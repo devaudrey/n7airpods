@@ -2,9 +2,9 @@
 
 This directory is the source for the AirPods relocatable resident extension. `install-extension.sh` copies it into a pinned
 NanoApps checkout for compilation; it no longer adds AirPods code to `system/silver_resident.c` or builds a
-replacement resident. The 1.1.4 installer instead uses `compatible/` to build the working resident's AirPods and
+replacement resident. The 1.1.5 installer instead uses `compatible/` to build the working resident's AirPods and
 snapshot services against NanoApps `31946cd`. The archived `upstream/` sources are from 0.1.2 and are not used by
-the 1.1.4 installer. The stock-path volume bridge is enabled by default and can be disabled with
+the 1.1.5 installer. The stock-path volume bridge is enabled by default and can be disabled with
 `/Apps/Data/airpods-stock-volume-sync.off`.
 
 ## The add-on
@@ -30,24 +30,64 @@ It has its own task and timer. If the Home slot does not point into this residen
 version, or AirPods support already runs, it does nothing. Trace tags: `APXARMED`, `APXBT`, `APXVOL`, `APXREADY`; the
 app logs `AAPSETUP` with the `aap_install_t` status.
 
-**Limits.** Themer accepts residents up to 256 KiB of memory; NanoApps 31946cd with the add-on needs 223 KiB. The app
+**Limits.** Themer accepts residents up to 256 KiB of memory; NanoApps 31946cd with the add-on needs 226 KiB. The app
 is close to the 1 MB loader limit (`tools/test_app_memory.py`). Raise `AIRPODS_EXT_VERSION` with every change to the
 add-on, or installed copies are not updated.
 
 Tested on a computer only: 82 saved residents (33 taken, 49 with other AirPods versions refused), Themer's own
 patcher before and after, and ARM emulation.
 
+## The swipe-down panel
+
+A swipe down from the top edge opens the AirPods page over the current screen; a swipe up closes it. Without connected
+AirPods the swipe does nothing. It works on the firmware's own screens and Home, also while music plays. It is left out inside other
+NanoApps, on the lock and passcode screens, during alarms, pairing, workouts and full-screen video, and while the display is turned.
+
+**Opening** (`compatible/system/silver_resident/airpods_panel.c`). The touch hook only recognises the swipe and starts a
+timer. In the timer's message, on the UI task, the resident takes an RGB565 picture of the display and gives Home the event of a tap
+on the AirPods icon, so the page goes through the ordinary launch, with its memory handling. During that call Home's
+"my application" slot answers with a stand-in that pushes the page onto the current screen instead, without the zoom. The slot
+is restored right after. If the app does not fit in memory beside the pictures (415 KB), it opens without the slide.
+The app has to stay installed; its icon still opens the full page.
+
+**The slide** (`app/aap_ctl/aap_panel.c`). The app finds the pictures through the service `AAPP` (`hb_aap_panel.h`), slides over the old
+screen, follows the finger while closing, and then asks the resident to pop the page.
+
+**Scrolling or closing** (`app/aap_ctl/aap_sheet.h`). A drag from the bottom 30 pixels moves the panel. Any other drag scrolls. Only when the
+page was already resting at its end does a drag up move the panel, and it must cover 30 % of the screen to close it,
+so flicking to the end of the page does not close it.
+
+**Closing over Now Playing.** NanoApps keeps an app that Now Playing covers and launches nothing else until it is gone. A panel closed over
+Now Playing looks covered, so the panel wraps the view class's exit method and reports a real exit while it closes (`APNLEXIT`).
+
+Trace tags: `APNLOPEN`, `APNLEXIT` and `APNLGONE`. Tested in ARM emulation with memory snapshots of an iPod. On one nano, opening and closing
+worked with the integrated resident; the add-on has not been tried on an iPod.
+
+**Without the icon.** "App on Home Screen" on the page keeps the app installed but off Home (`PREF_HOME_HIDDEN` in
+`/Apps/Data/airpods-settings.bin`; delete that file to get the icon back without AirPods). At startup the resident then
+does not add the icon. A change is applied once Home is in front (`AAPICON`): the firmware hides the icon, which only
+closes the gap on its own page, and the layout from before, without the icon, is laid out anew over all pages with the
+checks and rollback of a saved layout. Turned on again, the firmware puts the icon back where it was. An add-on on top
+of an installed resident does not offer the switch, because that resident adds the icon. Tested in ARM emulation,
+with the firmware's own Home code on a memory copy of one nano, and on that nano: after a restart with the switch off the icon was gone,
+and the page still opened with a swipe.
+
 ## Volume sync
 
-Both directions require a unique AVRCP/A2DP peer with a matching resident-owned AAP channel.
+Both directions require a unique AVRCP/A2DP peer that is known to be AirPods: it has the resident-owned AAP channel, or its
+address is that of the AirPods this iPod remembers (`hb_aap_volume_peer`).
 `/Apps/Data/airpods-stock-volume-sync.off` disables both.
 
-**When it starts.** Volume sync needs the AAP channel, which the resident opens about two seconds after the
-AirPods' audio link comes up. A one-second timer on the Home controller drives this on every screen
+**When it starts.** With remembered AirPods, as soon as they are the audio output. The AAP channel, which the resident opens
+about two seconds after the audio link comes up, is only needed the first time and for the corrections described below. A one-second timer on the Home controller drives this on every screen
 (`hb_aap_background_poll`), faster while the channel is opening. The app and Home dispatch still poll too; a guard
 drops overlapping polls. Trace tags: `AAPTIMER` when the timer is bound, then `AAPOPEN`, `AAPDONE` and `AVRCPPE`.
-`AVSYNCER 1` means a volume change was dropped because no AAP peer was open. Confirmed on one nano,
-alongside Themer and Layouts.
+`AVSYNCER 1` means no AirPods were there to take a volume changed on the nano; it is sent once they are. The polling was
+confirmed on one nano, alongside Themer and Layouts; the early start was tested in ARM emulation and with one pair of AirPods on that nano.
+
+**The firmware's own volume.** As audio moves to Bluetooth, the firmware sets the volume itself, several times within a
+millisecond. Sent on, it would replace the AirPods' volume, and did when the AAP channel opened before the move. A change
+therefore only counts as the user's if it comes 150 ms after the move and really changes the volume.
 
 **Handshake.** The firmware accepts a write a few milliseconds before the channel is really open. In recordings, two of
 three such early first frames were never answered, leaving the whole connection without settings, handoff or stem
@@ -56,6 +96,14 @@ five times if nothing arrives within 1.5 seconds.
 
 **After connecting.** The AirPods report their volume as they connect. Once the nano plays through them, its own volume
 is set to that (`AVFIRST`), unless it was changed on the nano in the meantime.
+
+**Before the first sound.** In recordings the AirPods report their volume 0.15 to 1.4 seconds before audio moves to them,
+and sound starts about 150 ms after that. The nano now looks every 20 ms while they connect (for at most three seconds),
+so `AVFIRST` and the volume limit (`AVLIMIT`) act as soon as audio moves. They used to wait for the AAP channel and a
+check once a second: in one recording the music played at 80% for half a second with the limit at 28%. The
+firmware keeps a volume for each output, so turning the nano down after pressing play but before audio had moved was
+lost. It is now carried over (`AVEARLY`), but only if it makes the AirPods quieter. On one nano the
+volume was right when the music started; the details above were tested in ARM emulation.
 
 **Themer.** Themer appends its extension to `/Library/resident.hbapp` and redirects one registration call; it keeps
 the AirPods code. `--replace-resident` moves an installed Themer V10 extension onto the new resident
@@ -68,7 +116,7 @@ local volume changes invalidate queued events. It does not intercept AVRCP comma
 
 **Nano to AirPods (opt-in, experimental).** Create `/Apps/Data/airpods-volume-outbound.on` and reboot. The sender
 chains to the stock AVRCP receiver to match responses, sends one Set Absolute Volume command at a time, gives up
-on an unanswered command after two seconds, and does not echo stem changes back. Remove the marker and reboot to
+on an unanswered command after one second and sends the newest volume, and does not echo stem changes back. Remove the marker and reboot to
 turn it off.
 
 Known risk: the sender runs on whichever task noticed the volume change (or received the previous reply), which

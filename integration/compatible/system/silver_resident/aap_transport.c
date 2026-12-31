@@ -431,6 +431,27 @@ int hb_aap_avrcp_find_peer(unsigned *cid_out, uint8_t peer[6])
     return 1;
 }
 
+static int remembered_airpods(const uint8_t peer[6]);
+
+/* The AirPods whose volume to follow. The control channel opens seconds after the audio link; until then the AirPods
+ * this iPod remembers are recognized by their address, so that the first volume changes are not lost. */
+int hb_aap_volume_peer(unsigned *cid_out, uint8_t peer[6])
+{
+    if (hb_aap_avrcp_find_peer(cid_out, peer)) return 1;
+    unsigned n = 0;
+    uint8_t *arr = ccb_base(&n);
+    if (!cid_out || !peer || !arr || (uintptr_t)arr > 0x0c000000u - n * CCB_SIZE) return 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t *ccb = arr + i * CCB_SIZE;
+        if (ccb[0] != 2u || avrcp_test_u16(ccb + 4) != AVRCP_PSM) continue;
+        unsigned cid = avrcp_test_u16(ccb + 2);
+        if (!avrcp_test_audio_peer(arr, n, cid, peer) || !remembered_airpods(peer)) return 0;
+        *cid_out = cid;
+        return 1;
+    }
+    return 0;
+}
+
 static uint8_t *find_chan(uint16_t psm, int require_open)
 {
     unsigned n = 0;
@@ -827,11 +848,22 @@ static uint8_t auto_pressed(void)
     return s_press_ms && hb_time_uptime_ms() - s_press_ms < PRESSED_MS;
 }
 
+static int remembered_airpods(const uint8_t peer[6])
+{
+    return s_auto.known && !memcmp(s_auto.addr, peer, 6);
+}
+
 static void auto_publish(void)
 {
+#ifdef AAP_EXTENSION                            /* the resident it is added to puts the icon there */
     s_aap.prefs = PREF_AVAILABLE | s_auto.prefs;
+#else
+    s_aap.prefs = PREF_AVAILABLE | PREF_HOME_SWITCH | s_auto.prefs;
+#endif
     s_aap.remembered = s_auto.known;
 }
+
+int hb_aap_home_hidden(void) { return (s_auto.prefs & PREF_HOME_HIDDEN) != 0; }
 
 static void auto_load(void)
 {
@@ -864,7 +896,7 @@ static void auto_requests(void)
     uint32_t req = s_aap.req_prefs;
     if (req) {
         s_aap.req_prefs = 0;
-        uint8_t prefs = (uint8_t)(req & (PREF_EAR_DETECT | PREF_AUTO_CONNECT));
+        uint8_t prefs = (uint8_t)(req & (PREF_EAR_DETECT | PREF_AUTO_CONNECT | PREF_HOME_HIDDEN));
         if (prefs != s_auto.prefs) { s_auto.prefs = prefs; s_auto_dirty = 1; }
     }
     if (s_bd_valid && s_aap.cid && s_aap.rx_count && s_ear_opens == s_aap.opens &&

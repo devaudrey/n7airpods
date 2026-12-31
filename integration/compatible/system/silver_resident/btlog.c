@@ -77,7 +77,7 @@ typedef struct {
 } btl_hdr_t;
 
 static btl_hdr_t *s_hdr;
-static uint16_t   s_cnt[BTL_CNT_SLOTS];
+static uint8_t    s_cnt[BTL_CNT_SLOTS];
 
 #define BTL_IN_DRAM(p) ((uint32_t)(p) >= 0x08000000u && (uint32_t)(p) < 0x0c000000u)
 
@@ -129,8 +129,8 @@ void btl_record(const uint32_t *f)
      * and then every 32nd, so a per-packet message cannot push the interesting records out. */
     if (level > 3u) {
         uint32_t k = ((lr >> 1) ^ (lr >> 11)) & (BTL_CNT_SLOTS - 1u);
-        uint16_t c = s_cnt[k];
-        if (c < 0xffffu) s_cnt[k] = (uint16_t)(c + 1u);
+        uint8_t c = s_cnt[k];
+        s_cnt[k] = c == 255u ? 224u : (uint8_t)(c + 1u);    /* stays above 64 and in step with the 32 */
         if (c >= 64u && (c & 31u) != 0u) { h->sampled_out++; return; }
     }
 
@@ -230,7 +230,7 @@ static int btl_avrcp_audio_peer_matches(uint32_t cid)
 {
     unsigned audio_cid;
     uint8_t audio_peer[6];
-    return hb_aap_avrcp_find_peer(&audio_cid, audio_peer) && audio_cid == cid;
+    return hb_aap_volume_peer(&audio_cid, audio_peer) && audio_cid == cid;
 }
 
 __attribute__((section(".text.hook"), used, noinline))

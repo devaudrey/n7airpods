@@ -68,7 +68,9 @@ the app, resident bridge, composer, or installer.
   `tools/test_addon_emulator.py` boots its result in Unicorn. `RESIDENT_SAMPLES` and `THEMER_PATCHER` add real files.
 - `python3 tools/test_compose_resident_extension.py` tests offline composition
   without Unicorn.
-- `tools/run_host_tests.sh` runs host protocol and parser tests.
+- `tools/run_host_tests.sh` runs host protocol, parser and gesture tests.
+- `NANOAPPS=.nanoapps-compatible tools/ui_preview/panel_test.sh` runs the swipe-down panel (slide, scrolling, closing) with
+  the real LVGL on the desktop, after `tools/ui_preview/build_host_lvgl.sh`.
 - For Unicorn, build a separate extension with
   `make -C .nanoapps/apps/aap_extension BUILD=build/emulator EXTRA_CFLAGS=-fno-inline`.
   Run `NANOAPPS=.nanoapps-compatible AAP_EXTENSION_BUILD=.nanoapps/apps/aap_extension/build/emulator python3 -m unittest discover -s tools`.
@@ -85,10 +87,10 @@ the app, resident bridge, composer, or installer.
 
 - `python3 tools/package_airpods_release.py` builds `build/packages/AirPods-G7.zip`
   and `build/packages/AirPods-G7-source.zip`.
-- `python3 tools/package_release.py` builds and verifies the 1.1.4 app ZIP
+- `python3 tools/package_release.py` builds and verifies the 1.1.5 app ZIP
   and developer source ZIP. Both release scripts require Apple
   product images and icon art. Keep the generic mode available for local builds.
-- The 1.1.4 ZIP has only `Apps/AirPods.nanoapp` and the read-me; the app adds its resident support itself. Use `--replace-resident BACKUP` only for deliberate
+- The 1.1.5 ZIP has only `Apps/AirPods.nanoapp` and the read-me; the app adds its resident support itself. Use `--replace-resident BACKUP` only for deliberate
   combined installs with a matching backup off the device.
 - The user ZIP contains `AirPods-G7/Apps/` and `AirPods-G7/Data/`, no resident,
   and no existing user data.

@@ -15,7 +15,10 @@ static uint8_t s_home_plist_probes_ready;
 static home_plist_method_fn s_home_plist_save_original;
 static home_plist_method_fn s_home_plist_load_original;
 
-static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup);
+static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup, uint8_t *layout, uint32_t layout_size);
+static const char *s_hidden_id;                 /* installed, but wanted off the Home Screen */
+
+void hb_home_set_hidden(const char *id) { s_hidden_id = id; }
 
 int hb_home_snapshot_configure(home_snapshot_state_t *state,
                                void (*postpone_release)(void),
@@ -239,6 +242,11 @@ static uint32_t hb_home_model_lookup_id(void *model, const uint8_t *id,
 
 static int hb_home_snapshot_lookup(void *model, const char *id, uint32_t length)
 {
+    uint32_t i = 0;
+    if (s_hidden_id) {                          /* the model still knows an icon that was hidden */
+        while (i < length && s_hidden_id[i] == id[i]) i++;
+        if (i == length && !s_hidden_id[i]) return 0;
+    }
     return hb_home_model_lookup_id(model, (const uint8_t *)id, length) != 0u;
 }
 
@@ -349,7 +357,7 @@ int hb_home_snapshot_validate_id(uint32_t snapshot_id)
 
 int hb_home_snapshot_restore_now(uint32_t snapshot_id)
 {
-    if (!hb_home_apply_snapshot(snapshot_id, 0))
+    if (!hb_home_apply_snapshot(snapshot_id, 0, 0, 0))
         return 0;
     /* Home's view may not exist while the app is in front. Retry the user's
      * selection on return, replacing any still-settling startup selection. */
@@ -379,7 +387,26 @@ static int hb_home_clear_saved_icon_pages(void *model, uint32_t *page_count)
     return 1;
 }
 
-static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup)
+/* Take an icon off the Home Screen and move everything after it up, across pages. The firmware only moves the icons
+ * of the same page. The layout from before, without the icon, is laid out anew and checked like a saved one. */
+int hb_home_remove_icon(const char *id)
+{
+    uint32_t size = hb_fs_size(HOME_ICONSTATE_PATH);
+    uint8_t *before = size && size <= HOME_SNAPSHOT_MAX_SIZE ? (uint8_t *)hb_os_alloc(size) : 0;
+    if (before && hb_fs_read(HOME_ICONSTATE_PATH, before, size) != size) {
+        hb_os_free(before);
+        before = 0;
+    }
+    hb_home_set_hidden(id);
+    hb_silver_home_hide_item(id);
+    if (before && hb_home_apply_snapshot(0, 0, before, size)) return 1;
+    hb_silver_home_trim_pages();                /* the icon is gone all the same */
+    hb_silver_home_reload();
+    return 0;
+}
+
+/* `layout`: apply this instead of a saved one; it is freed here. */
+static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup, uint8_t *layout, uint32_t layout_size)
 {
     typedef void *(*model_getter_fn)(void);
     typedef void (*home_rebuild_fn)(void *, void *);
@@ -388,9 +415,9 @@ static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup)
     uint32_t serialized_size = 0, serialized_read, cleared_pages;
     uint32_t merged_size;
     char snapshot_path[HOME_SNAPSHOT_PATH_SIZE];
-    uint8_t *snapshot = 0, *current = 0, *serialized = 0, *merged = 0;
+    uint8_t *snapshot = layout, *current = 0, *serialized = 0, *merged = 0;
     void *model;
-    int load_result, rollback_write, rollback_load, reload_status, per_page, is_order;
+    int load_result, rollback_write, rollback_load, reload_status, per_page, is_order = 0;
     int result = 0;
     int model_order_status = -1;
     int first_two_status = -1;
@@ -403,7 +430,7 @@ static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup)
     if (startup && !s_snapshot_state->active)
         return 0;
 
-    snapshot_size = home_snapshot_source(snapshot_id, snapshot_path, &is_order);
+    snapshot_size = layout ? layout_size : home_snapshot_source(snapshot_id, snapshot_path, &is_order);
     current_size = hb_fs_size(HOME_ICONSTATE_PATH);
     if (snapshot_size == 0u || snapshot_size > HOME_SNAPSHOT_MAX_SIZE ||
         current_size == 0u || current_size > HOME_SNAPSHOT_MAX_SIZE) {
@@ -411,14 +438,14 @@ static int hb_home_apply_snapshot(uint32_t snapshot_id, int startup)
         goto failed;
     }
 
-    snapshot = (uint8_t *)hb_os_alloc(snapshot_size);
+    if (!layout) snapshot = (uint8_t *)hb_os_alloc(snapshot_size);
     current = (uint8_t *)hb_os_alloc(current_size);
     if (!snapshot || !current) {
         hb_trace_log("SNAPMEM!", snapshot_size, current_size);
         goto failed;
     }
 
-    snapshot_read = hb_fs_read(snapshot_path, snapshot, snapshot_size);
+    snapshot_read = layout ? snapshot_size : hb_fs_read(snapshot_path, snapshot, snapshot_size);
     current_read = hb_fs_read(HOME_ICONSTATE_PATH, current, current_size);
     if (snapshot_read != snapshot_size || current_read != current_size) {
         hb_trace_log("SNAPREAD", snapshot_read, current_read);
@@ -575,7 +602,7 @@ void hb_home_apply_pending_snapshot(void)
     if (!state->active)
         return;
     if (!state->applied) {
-        (void)hb_home_apply_snapshot(state->id, 1);
+        (void)hb_home_apply_snapshot(state->id, 1, 0, 0);
         return;
     }
     /* The model and plist are already committed. Refresh just the view,

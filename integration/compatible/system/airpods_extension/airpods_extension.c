@@ -4,6 +4,7 @@
  * runs the entry it took over (NanoApps, with whatever other add-ons it carries), and then wraps what that set up:
  *   - the Home controller's action and message slots, to install the Bluetooth hooks and to keep polling;
  *   - the firmware's volume setter, on top of the resident's own EarPods hook;
+ *   - the firmware's touch entry, on top of the resident's own hook, for the swipe that opens the page;
  *   - the shared trace function, to answer the app's service query.
  * No byte of the resident or of another add-on is relied on or changed. If the resident already has AirPods
  * support, or its hooks are not in place, the add-on stays out of the way. */
@@ -14,8 +15,10 @@
 #include "hb_aap_shared.h"
 #include "hb_silver_uitask.h"
 #include "hb_silver_timer_addrs.h"
+#include "hb_touch_mb.h"
 #include "compat_fixes.h"
 #include "media_memory.h"
+#include "airpods_panel.h"
 #include "airpods_extension.h"
 #include <stddef.h>
 #include <string.h>
@@ -52,13 +55,15 @@ static void (*s_prev_trace)(const char *tag, uint32_t v1, uint32_t v2);
 static void trace_hook(const char *tag, uint32_t service, uint32_t result_address)
 {
     static const char query[] = HB_EXTENSION_QUERY_TAG;
-    if ((service == HB_EXTENSION_AAP_SERVICE || service == AIRPODS_EXT_VERSION_SERVICE) && !(result_address & 3u) && in_dram(result_address) &&
+    if ((service == HB_EXTENSION_AAP_SERVICE || service == AIRPODS_EXT_VERSION_SERVICE ||
+         service == HB_AAP_PANEL_SERVICE) && !(result_address & 3u) && in_dram(result_address) &&
         in_dram((uint32_t)(uintptr_t)tag) && memcmp(tag, query, sizeof query - 1u) == 0) {
         hb_extension_query_result_t *result = (hb_extension_query_result_t *)(uintptr_t)result_address;
         result->magic = HB_EXTENSION_QUERY_MAGIC;
         result->abi = HB_EXTENSION_QUERY_ABI;
         result->size = sizeof *result;
         result->service = service == HB_EXTENSION_AAP_SERVICE ? (uint32_t)(uintptr_t)hb_aap_shared_state()
+                        : service == HB_AAP_PANEL_SERVICE     ? (uint32_t)(uintptr_t)airpods_panel_service()
                                                               : (uint32_t)(uintptr_t)&airpods_ext_record;
         return;
     }
@@ -180,6 +185,29 @@ static int patch_volume(void)
     return 2;
 }
 
+/* ---- the touch entry ----
+ * Only on top of the resident's hook, which is what keeps hb_shared's touch sample. */
+#define POSTTOUCH 0x084a27f6u
+static int (*s_touch_prev)(void *self);
+
+static int touch_hook(void *self)
+{
+    int r = s_touch_prev(self);
+    if (hb_shared->touch[0] == (int32_t)HB_TOUCH_MB_MAGIC)
+        airpods_panel_touch(hb_shared->touch[1], hb_shared->touch[2], hb_shared->touch[3]);
+    return r;
+}
+
+static int patch_volume_and_touch(void)
+{
+    uint32_t target = jump_target((const uint8_t *)POSTTOUCH);
+    if (target) {
+        s_touch_prev = (int (*)(void *))(uintptr_t)target;
+        hb_silver_repoint_function(POSTTOUCH, (void *)&touch_hook);
+    }
+    return patch_volume();
+}
+
 /* ---- the background task ---- */
 #define OS_SLEEP_MS   0x0842b1ddu
 #define OS_TASK_ALLOC 0x083d4e28u
@@ -192,7 +220,7 @@ static void airpods_task(void)
 {
     for (;;) {
         stock_volume_sync_poll();
-        ((void (*)(uint32_t, uint32_t))OS_SLEEP_MS)(100u, 0u);
+        ((void (*)(uint32_t, uint32_t))OS_SLEEP_MS)(stock_volume_sync_wait(), 0u);
     }
 }
 
@@ -254,8 +282,8 @@ static int dispatch_hook(void *self, const char *name, void *msg)
     }
     r = s_prev_dispatch(self, name, msg);
     if (first) {                        /* now the resident's own volume hook, if it has one, is in place */
-        hooked = with_code_patches(patch_volume, 1);
-        hb_trace_log("APXVOL  ", (uint32_t)hooked, 0);
+        hooked = with_code_patches(patch_volume_and_touch, 1);
+        hb_trace_log("APXVOL  ", (uint32_t)hooked, s_touch_prev != 0);
         if (hooked > 0) {
             (void)aap_volume_sync_init(1);
             (void)stock_volume_sync_init(1);
@@ -265,11 +293,13 @@ static int dispatch_hook(void *self, const char *name, void *msg)
         hb_trace_log("APXREADY", hb_os_heap_largest(), hb_os_heap_free());
     }
     timer_bind(self);
+    airpods_panel_bind(self, hb_aap_shared_state());
     return r;
 }
 
 static int message_hook(void *self, void *msg)
 {
+    if (airpods_panel_message(msg)) return 1;
     if (msg && *(uint32_t *)((char *)msg + 4u) == 16u && *(void **)((char *)msg + 8u) == (void *)s_timer) {
         timer_start(hb_aap_background_poll());
         return 1;

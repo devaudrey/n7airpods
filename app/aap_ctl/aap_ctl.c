@@ -20,6 +20,8 @@
 #include "aap_present.h"
 #include "aap_ui.h"
 #include "aap_install.h"
+#include "aap_panel.h"
+#include "aap_refresh.h"
 #include "airpods_extension.h"
 #include <string.h>
 
@@ -106,6 +108,20 @@ static const aap_ui_ops_t k_ops = { op_mode, op_ctl, op_connect, op_prefs, op_se
 /* ---- one UI tick: drive the resident's poll, refresh the page ---- */
 #define US() (*(volatile uint32_t *)0x3c700484u)       /* the free-running microsecond counter (hb_time's source) */
 
+uint32_t aap_us(void) { return US(); }
+
+/* While the page or the panel moves, a frame starts with a refresh of the display (aap_refresh.h). */
+#define DISPLAY_PORT ((const volatile uint32_t *)0x3cf00024u)
+#define DISPLAY_BIT  (1u << 6)
+static aap_refresh_t s_refresh;
+static void display_wait(void)
+{
+    int off = s_refresh.off;
+    if (!aap_ui_snap_active() && !aap_panel_busy()) return;
+    refresh_wait(&s_refresh, DISPLAY_PORT, DISPLAY_BIT, (const volatile uint32_t *)0x3c700484u);
+    if (s_refresh.off != off) hb_trace_log("UIREFOFF", 0, 0);
+}
+
 /* Frame probe, written to ./start trace every 2 s:
  *   UIFRM   frames, longest gap between frames (ms)
  *   UIPOLL  average, longest time in the resident's poll (us)
@@ -113,20 +129,23 @@ static const aap_ui_ops_t k_ops = { op_mode, op_ctl, op_connect, op_prefs, op_se
  *   UIRENX  longest render (us)
  *   UIPRES  direct presents while scrolling: count, average us (the whole cost of a scroll frame in fast mode)
  *   UIPRESX longest present (us); ms<<16 | frames spent in fast scroll in the window (frames/ms = frame rate)
- *   UISNAP  page cache (printed when it changes): pictures<<16|failures, last ms<<24|biggest free block (bytes)
+ *   UISNAP  the page's picture (printed when it changes): pictures<<16|failures, last ms<<24|its bytes
  * "render" = from the end of this callback to the post-render callback = lv_timer_handler + flush. */
 static uint32_t s_t_cb_end, s_ren_n, s_ren_sum, s_ren_max;
 static uint32_t s_pres_n, s_pres_sum, s_pres_max;      /* direct presents while scrolling: count, us total, longest */
 static uint32_t s_fast_frames, s_fast_t0, s_fast_ms;   /* frames spent in fast scroll, and for how long (ms) */
 static void aap_post(void)
 {
+    int presented = 0;
     uint32_t d = US() - s_t_cb_end;
     if (d > 1500u) { s_ren_n++; s_ren_sum += d; if (d > s_ren_max) s_ren_max = d; }
-    if (aap_ui_snap_active()) {
-        uint32_t t0 = US();
+    uint32_t t0 = US();
+    int fast = aap_ui_snap_active();
+    if (!aap_panel_busy()) presented = aap_ui_frame(t0);
+    if (fast) {
         if (!s_fast_t0) s_fast_t0 = t0 | 1u;
         s_fast_frames++;
-        if (aap_ui_present_tick()) {
+        if (presented) {
             uint32_t pd = US() - t0;
             s_pres_n++; s_pres_sum += pd; if (pd > s_pres_max) s_pres_max = pd;
         }
@@ -134,6 +153,7 @@ static void aap_post(void)
     } else {
         s_fast_t0 = 0;
     }
+    aap_panel_post(presented);
 }
 
 #ifdef AAP_UI_BENCH
@@ -152,6 +172,7 @@ static void aap_tick(void)
         return;
     }
 #endif
+    display_wait();
     setup_tick();
     hb_aap_state_t *t = transport();
     /* Home dispatch is quiet while we are the foreground app, so the resident's poll (channel upkeep,
@@ -177,18 +198,19 @@ static void aap_tick(void)
             s_pres_n = s_pres_sum = s_pres_max = 0; s_fast_frames = s_fast_ms = 0;
         }
         {
-            uint32_t sn_taken, sn_failed, sn_ms, sn_free;
-            aap_ui_snap_stats(&sn_taken, &sn_failed, &sn_ms, &sn_free);
+            uint32_t sn_taken, sn_failed, sn_ms, sn_bytes;
+            aap_ui_snap_stats(&sn_taken, &sn_failed, &sn_ms, &sn_bytes);
             static uint32_t sn_last;
-            if (sn_taken + sn_failed != sn_last) {                 /* the page cache: pictures, failures, ms, biggest free block */
+            if (sn_taken + sn_failed != sn_last) {                 /* the page's picture */
                 sn_last = sn_taken + sn_failed;
-                hb_trace_log("UISNAP  ", (sn_taken << 16) | (sn_failed & 0xffffu), (sn_ms << 24) | (sn_free & 0xffffffu));
+                hb_trace_log("UISNAP  ", (sn_taken << 16) | (sn_failed & 0xffffu), (sn_ms << 24) | (sn_bytes & 0xffffffu));
             }
         }
         p_t0 = now; p_frames = 0; p_gap = 0; p_poll_sum = 0; p_poll_max = 0;
         s_ren_n = 0; s_ren_sum = 0; s_ren_max = 0;
     }
-    if ((int32_t)(now - s_last_ui_ms) >= 100) {           /* the page needs 10 Hz, not the frame rate */
+    aap_panel_tick();
+    if (!aap_panel_busy() && (int32_t)(now - s_last_ui_ms) >= 100) {           /* the page needs 10 Hz, not the frame rate */
         s_last_ui_ms = now;
         aap_ui_update(t, now);
     }
@@ -204,16 +226,12 @@ HB_APP_ENTRY(payload_entry)
     setup_check();
     extern unsigned int hb_lv_first_refresh_us;      /* sdk/hb_lv_surface.c: the first full-screen refresh */
     hb_trace_log("LVFIRST ", hb_lv_first_refresh_us, 0);
-    {   /* the direct presenter, and touch sampling at the frame rate: LVGL reads the touch panel every 30 ms by default,
-         * which caps a drag at 33 position updates a second; 8 ms follows every frame. The fling slows down per
-         * read (10 % by default at 30 ms), so a shorter period needs a smaller percentage to travel as far. */
-        aap_ui_set_present(aap_present565);
+    {   /* the touch panel is read on every frame; LVGL's default is every 30 ms */
         lv_indev_t *in = lv_indev_get_next(NULL);
-        if (in) {
-            lv_timer_t *rt = lv_indev_get_read_timer(in);
-            if (rt) lv_timer_set_period(rt, 8);
-            lv_indev_set_scroll_throw(in, 3);
-        }
+        if (in) lv_timer_set_period(lv_indev_get_read_timer(in), 1);
+        aap_ui_set_present(aap_present_picture);
+        aap_ui_snap_now();
+        aap_panel_start(in);
     }
     hb_lv_set_frame_cb(aap_tick);
     hb_lv_set_post_cb(aap_post);

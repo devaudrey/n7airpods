@@ -116,8 +116,8 @@ class BackgroundTransportTests(unittest.TestCase):
         self.run_ms(3000)
         self.assertEqual(self.frames, 4)        # hello, subscribe, features, key request
         self.assertEqual(self.delay, 1000)
-        self.set_volume(128)
-        self.assertEqual(self.sent, [64])
+        self.set_volume(100)
+        self.assertEqual(self.sent, [50])
 
     def test_handshake_waits_until_the_channel_is_open(self):
         """Recorded: a first frame sent 5 ms before the firmware's open event was never answered."""

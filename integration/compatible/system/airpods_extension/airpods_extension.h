@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define AIRPODS_EXT_MARKER  "N7AIRPODS_EXTENSION_REC"   /* 24 bytes with the terminator */
-#define AIRPODS_EXT_VERSION 1                           /* raise with every change to the add-on; a plain number */
+#define AIRPODS_EXT_VERSION 2                           /* raise with every change to the add-on; a plain number */
 
 /* Answered through the service query with the address of the running add-on's record. */
 #define AIRPODS_EXT_VERSION_SERVICE 0x56504141u         /* 'AAPV' */

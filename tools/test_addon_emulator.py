@@ -24,13 +24,22 @@ DISPATCH, MESSAGE = 0x087CBB6C, 0x087CBA1C
 VOL_SET, VOL_STOCK = 0x081E47A8, bytes.fromhex("2de9f047044600200229")
 LOG_SLOT, LOG_STOCK = 0x087EAA5C, 0x082BFF0D
 OS_ALLOC, UPTIME = 0x0842B440, 0x3C700484
-AAP, VERSION_QUERY = 0x41504141, 0x56504141
+AAP, VERSION_QUERY, PANEL = 0x41504141, 0x56504141, 0x50504141
+HOME_APP, PUSH, EXIT_SLOT, EXIT_STOCK = 0x081AF481, 0x081C4996, 0x087E718C, 0x0847D02B
+TOUCH, PANEL_MAGIC = 0x084A27F6, 0x4C4E5041
 AAP_MAGIC, QUERY_MAGIC = 0x32504141, 0x51584248
 
 
 def symbols(elf):
     out = subprocess.check_output(["arm-none-eabi-nm", str(elf)], text=True)
     return {p[2]: int(p[0], 16) & ~1 for line in out.splitlines() if len(p := line.split()) == 3}
+
+
+def long_jump(target):
+    """movw r12 / movt r12 / bx r12, as the SDK writes it."""
+    def half(op, v):
+        return struct.pack("<2H", op | (v >> 11 & 1) << 10 | v >> 12, (v >> 8 & 7) << 12 | 0xC00 | v & 0xFF)
+    return half(0xF240, (target | 1) & 0xFFFF) + half(0xF2C0, target >> 16) + bytes.fromhex("6047")
 
 
 class Machine:
@@ -191,6 +200,77 @@ class AddonTests(unittest.TestCase):
         m.boot()
         self.home(m)
         self.assertEqual(bytes(m.uc.mem_read(VOL_SET, 10)), b"\x00\xbf" * 5)
+
+    def test_panel_swipe(self):
+        m = self.machine()
+        touch = BASE + self.base["t_touch"]                             # the resident's touch hook
+        m.uc.mem_write(TOUCH, long_jump(touch))
+        m.native = range(TOUCH, TOUCH + 10)
+        m.boot()
+        self.home(m)
+        panel = m.query(m.shared, PANEL)
+        self.assertEqual(m.word(panel), PANEL_MAGIC)
+        clock = [1000]
+
+        def swipe():                                                    # -> the timer it started
+            before = len(m.calls)
+            for y, down in ((5, 1), (50, 1), (100, 1), (100, 0)):
+                clock[0] += 16
+                m.uc.mem_write(UPTIME, struct.pack("<I", clock[0] * 1000))
+                self.assertEqual(m.call(TOUCH, 100, y, down), 5)        # the resident's hook still runs
+            return m.calls[-1][1][0] if len(m.calls) > before else None
+        self.assertIsNone(swipe())                                       # no AirPods: nothing at all
+        m.call(BASE + self.base["t_connect"], m.query(m.shared, AAP), 5)
+        timer = swipe()
+        self.assertIsNotNone(timer)
+        message = SCRATCH + 0x200
+        m.word(message + 4, 16)
+        m.word(message + 8, timer)
+        self.assertEqual(m.call(m.word(MESSAGE), SCRATCH + 0x1000, message), 1)
+        self.assertEqual((self.count(m, "g_messages"), m.word(panel + 12)), (0, 0))     # nothing to open it over here
+
+    def test_panel_over_home_does_not_push_through_its_own_stand_in(self):
+        m = self.machine()
+        m.boot()
+        home, vtable, page = SCRATCH + 0x1000, SCRATCH + 0x1100, SCRATCH + 0x1400
+        m.word(home, vtable)
+        m.word(vtable + 0xD0, HOME_APP)
+        m.call(m.word(DISPATCH), home, SCRATCH + 0x100, 0)
+        m.word(vtable + 0xD0, 0x08001235)                               # while the resident handles the tap
+        seen = []
+        m.special[PUSH] = lambda args: seen.append((args[1], m.word(vtable + 0xD0))) or 0
+        m.word(m.start + self.own["s_below"], home)
+        m.call(m.start + self.own["panel_push"], 0, page)
+        self.assertEqual(seen, [(page, HOME_APP)])
+
+    def test_panel_closed_over_now_playing_has_really_left(self):
+        m = self.machine()
+        m.word(EXIT_SLOT, EXIT_STOCK)
+        m.boot()
+        self.home(m)
+        hook, view, vtable, resident = m.word(EXIT_SLOT), SCRATCH + 0x1000, SCRATCH + 0x1100, 0x08005001
+        self.assertNotEqual(hook, EXIT_STOCK)
+        m.word(view, vtable)
+        m.word(vtable + 0x104, resident)
+        stock, left = [], []
+        m.special[EXIT_STOCK & ~1] = lambda args: stock.append(args[:2]) or 0
+        m.special[resident & ~1] = lambda args: left.append(args[:2]) or 0
+        m.call(hook & ~1, view, 8)                                      # covered: the app stays
+        self.assertEqual((stock, left), ([[view, 8]], []))
+        m.uc.mem_write(m.start + self.own["s_popping"], b"\1")          # the panel is being closed
+        m.call(hook & ~1, view, 8)
+        self.assertEqual(left, [[view, 0x13]])
+        m.call(hook & ~1, view, 0x13)                                   # said already
+        m.word(vtable + 0x104, hook)                                    # some other view
+        m.call(hook & ~1, view, 8)
+        self.assertEqual((len(stock), len(left)), (4, 1))
+
+    def test_no_touch_hook_without_the_residents(self):
+        m = self.machine()
+        m.uc.mem_write(TOUCH, b"\x00\xbf" * 5)
+        m.boot()
+        self.home(m)
+        self.assertEqual(bytes(m.uc.mem_read(TOUCH, 10)), b"\x00\xbf" * 5)
 
     def assert_dormant(self, m):
         trace = m.word(m.shared + m.trace_at)

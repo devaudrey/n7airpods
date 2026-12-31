@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.5 (unreleased) - NanoApps 31946cd: swipe-down panel and faster volume sync
+
+This is the n7airpods version, not the NanoApps one. App and AirPods support must be updated together: copy the app, open it
+and tap **Set Up** again, or replace the integrated resident.
+
+- Open the AirPods page from any screen of the iPod with a swipe down from the top edge while AirPods are connected, and
+  close it with a swipe up. See [the notes](integration/README.md#the-swipe-down-panel).
+- Add "App on Home Screen" to the AirPods page. Turned off, the icon goes away and the icons after it move up; the page
+  still opens with a swipe down from the top. It needs the resident from `integration/compatible`.
+- Follow volume changes as soon as remembered AirPods connect, in both directions. They were ignored for the first seconds.
+  AirPods that connect too loud are turned down before the music starts instead of up to a few seconds later, turning the
+  iPod down while they connect counts, and the iPod's old volume no longer replaces theirs.
+  The slider also follows a swipe along the stem while it lasts, and an unanswered volume is sent again after a second.
+- Scroll the page more smoothly: it moves with the display's refresh and takes much less time to draw.
+- Need about 225 KB less memory for the app.
+- Tested on one nano with the integrated resident: volume when the music starts, the panel, and hiding the icon. The add-on
+  that Set Up installs has only been tested in ARM emulation.
+
 ## 1.1.4 - NanoApps 31946cd: handoff, ear detection and room for big apps
 
 This is the n7airpods version, not the NanoApps one. NanoApps `31946cd` (2026-12-23) is newer than NanoApps 1.1.5.

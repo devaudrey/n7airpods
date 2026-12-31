@@ -3,7 +3,7 @@ APP_NAME   := aap_ctl
 # draws plain stand-ins (./install.sh --no-apple-art also leaves out the icon art).
 APPLE_ART  ?= 1
 ART_SRC    := $(if $(filter 1,$(APPLE_ART)),aap_art.c,aap_art_none.c)
-SRCS       := aap_ctl.c aap_ui.c aap_models.c $(ART_SRC) aap_icons.c aap_font_14.c aap_font_16.c aap_font_20.c aap_snap.c aap_present.c aap_install.c aap_extension_blob.c
+SRCS       := aap_ctl.c aap_ui.c aap_models.c $(ART_SRC) aap_icons.c aap_font_14.c aap_font_16.c aap_font_20.c aap_snap.c aap_present.c aap_panel.c aap_install.c aap_extension_blob.c
 LV_SURFACE := 1
 # Keep the smaller pool and its LVGL objects private to this app.
 override LVGL_BUILD := $(CURDIR)/build/lvgl_aap

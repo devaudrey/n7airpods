@@ -3,7 +3,7 @@
 APP_NAME := airpods_extension
 RES      := ../silver_resident
 SRCS     := airpods_extension.c $(RES)/aap_transport.c $(RES)/aap_le.c $(RES)/aes128.c $(RES)/btlog.c \
-            $(RES)/did_spoof.c $(RES)/airpods_volume_sync.c
+            $(RES)/did_spoof.c $(RES)/airpods_volume_sync.c $(RES)/airpods_panel.c
 RELOC    := 1
 EXTRA_CFLAGS += -DAAP_EXTENSION -I$(RES)
 include ../../sdk/hb_app.mk

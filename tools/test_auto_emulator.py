@@ -20,7 +20,7 @@ SERVICES, DEVICES, GET_DEVICE, CONNECT = 0x084127E4, 0x0841D3C0, 0x0840CDC4, 0x0
 DISPATCH, L2C_OPEN, L2C_WRITE, BS_INIT, BS_PUT = 0x084173DC, 0x083D8A60, 0x08415AC0, 0x08410556, 0x0841057E
 AVRCP_COMMAND, SELF, RX = 0x080F0948, 0x08A8D790, 0x088E7000
 STOCK_SET_LIMIT, LIMIT_SLOT = 0x081E440C, 0x087A04B0 + 0xA8
-MAGIC, EAR, AUTO, AVAILABLE = 0x31415041, 1, 2, 1 << 31
+MAGIC, EAR, AUTO, AVAILABLE = 0x31415041, 1, 2, 3 << 30   # the settings, and the switch for the icon
 LINKED = AUDIO + [AAP]
 
 
@@ -107,6 +107,7 @@ class AutoTests(unittest.TestCase):
         m = self.m
         m.channels(AUDIO)
         self.route(5)
+        m.call("stock_volume_sync_poll")
         m.now += 5000
         m.call("hb_aap_poll")
         m.channels(LINKED)
@@ -139,7 +140,7 @@ class AutoTests(unittest.TestCase):
         end = self.m.now + duration
         while self.m.now < end:
             self.m.call("stock_volume_sync_poll")
-            self.m.now += 100
+            self.m.now += self.m.call("stock_volume_sync_wait")
         out, self.log = self.log, []
         return out
 
@@ -269,13 +270,14 @@ class AutoTests(unittest.TestCase):
     def set_volume(self, value):
         """What the hook does with a volume from the iPod's buttons or slider."""
         m = self.m
-        for reg, v in ((UC_ARM_REG_R0, m.MANAGER), (UC_ARM_REG_R1, 5), (UC_ARM_REG_R2, value),
+        route = m.uc.mem_read(m.MANAGER + 100, 1)[0]
+        for reg, v in ((UC_ARM_REG_R0, m.MANAGER), (UC_ARM_REG_R1, route), (UC_ARM_REG_R2, value),
                        (UC_ARM_REG_SP, 0x09F80000), (UC_ARM_REG_LR, STOP | 1)):
             m.uc.reg_write(reg, v)
         m.uc.emu_start(m.addr("stock_volume_sync_limit") | 1, STOP, count=100000)
         m.assert_stopped()
         self.current(m.uc.reg_read(UC_ARM_REG_R0))
-        m.call("aap_volume_sync_local_set", m.MANAGER, 5)
+        m.call("aap_volume_sync_local_set", m.MANAGER, route)
 
     def answer(self):
         self.m.word(self.m.addr("s_set_inflight"), 0)
@@ -306,6 +308,31 @@ class AutoTests(unittest.TestCase):
         self.stem(94)
         self.run_ms(300)
         self.assertEqual((self.current(), self.answer()), (189, []))
+
+    def test_unanswered_volume_is_followed_by_the_newest_one(self):
+        self.start(linked=True)
+        self.play(1)
+        self.set_volume(128)
+        self.set_volume(160)
+        self.set_volume(200)
+        self.assertEqual(self.sent, [64])                   # one at a time
+        self.run_ms(900)
+        self.assertEqual(self.sent, [64])
+        self.run_ms(300)                                    # nobody touches the volume again
+        self.assertEqual(self.sent, [64, 99])
+        self.answer()
+        self.run_ms(3000)
+        self.assertEqual(self.answer(), [])
+
+    def test_answer_with_a_rounded_volume_counts(self):
+        self.start(linked=True)
+        m = self.m
+        self.set_volume(128)
+        label = m.word(m.addr("s_set_inflight_label")) & 0xFF
+        for answered, left in ((label ^ 1, 1), (label, 0)):
+            m.uc.mem_write(RX, bytes([answered, 60]))
+            m.call("aap_volume_sync_set_response", 0x44, RX)
+            self.assertEqual(m.word(m.addr("s_set_inflight")), left)
 
     def test_another_devices_volume_is_left_alone_until_this_ipod_plays(self):
         self.start(linked=True, limit=191)
@@ -346,6 +373,177 @@ class AutoTests(unittest.TestCase):
         self.set_volume(200)                                # the iPod's own change is newer
         self.run_ms(3000)
         self.assertEqual((self.current(), self.answer()), (200, [99]))
+
+    # ---- the seconds between the audio link and the control channel
+    def connecting(self, known=1, others=()):
+        """The audio link is up, the control channel is not open yet."""
+        self.start(known=known)
+        self.current(128)
+        self.run_ms(300)
+        self.m.channels(AUDIO + list(others))
+        self.route(5)
+
+    def test_firmwares_own_volume_on_connecting_is_not_sent(self):
+        self.connecting()
+        for value in (56, 146, 146):                        # before the resident has even noticed the route
+            self.set_volume(value)
+        self.run_ms(100)
+        self.set_volume(140)
+        self.run_ms(2000)
+        self.set_volume(140)                                # set again to what it is
+        self.assertEqual(self.answer(), [])
+
+    def test_firmwares_own_volume_is_not_sent_when_the_control_channel_opened_first(self):
+        self.start(linked=True)
+        self.route(0)
+        self.run_ms(300)
+        self.route(5)
+        for value in (65, 73, 73):
+            self.set_volume(value)
+        self.run_ms(2000)
+        self.assertEqual(self.answer(), [])
+        self.set_volume(60)
+        self.assertEqual(self.answer(), [30])
+
+    def test_too_loud_airpods_are_turned_down_before_the_music_starts(self):
+        """As recorded: 80% reported, the limit at 28%, sound 155 ms after audio moved to them."""
+        self.start()
+        self.m.limit = 73
+        self.current(128)
+        self.play(1)
+        self.run_ms(300)
+        self.m.channels(AUDIO)
+        self.stem(0x66, 0x082BC214)
+        self.run_ms(1300)
+        self.assertEqual(self.answer(), [])                 # audio is not theirs yet
+        self.route(5)
+        self.set_volume(73)
+        self.run_ms(40)
+        self.assertEqual(self.answer(), [36])
+        self.run_ms(3000)
+        self.assertEqual(self.answer(), [])
+
+    def test_slider_is_right_before_the_music_starts(self):
+        self.connecting()
+        self.stem(100, 0x082BC214)
+        self.run_ms(500)
+        self.assertEqual(self.current(), 128)
+        self.play(1)
+        self.run_ms(40)
+        self.assertEqual((self.current(), self.answer()), (202, []))
+
+    def early(self, *values, reported=100, wait=900):
+        """Play was pressed, the AirPods are linked, and the iPod's volume changes before audio moves to them."""
+        self.start()
+        self.play(1)
+        self.set_volume(150)                                # the firmware's own, for this output
+        self.run_ms(300)
+        self.m.channels(AUDIO)
+        self.stem(reported, 0x082BC214)
+        for value in values:
+            self.set_volume(value)
+        self.run_ms(wait)
+        self.route(5)
+        self.set_volume(128)
+        self.run_ms(40)
+        return self.current(), self.answer()
+
+    def test_turning_the_ipod_down_before_audio_moves_counts(self):
+        self.assertEqual(self.early(140, 90, 60), (60, [30]))
+        self.run_ms(3000)
+        self.assertEqual((self.current(), self.answer()), (60, []))
+
+    def test_volume_set_before_audio_moves_never_makes_them_louder(self):
+        self.assertEqual(self.early(200, reported=20), (40, []))
+
+    def test_volume_set_long_before_does_not_count(self):
+        self.assertEqual(self.early(60, wait=4000), (202, []))
+
+    def test_firmwares_volume_for_the_other_output_does_not_count(self):
+        self.start(linked=True)
+        self.play(1)
+        self.set_volume(128)
+        self.run_ms(300)
+        self.answer()
+        self.m.channels([])
+        self.route(0)
+        for value in (30, 20):
+            self.set_volume(value)
+        self.run_ms(600)
+        self.m.channels(AUDIO)
+        self.stem(64, 0x082BC214)
+        self.route(5)
+        self.set_volume(128)
+        self.run_ms(1500)
+        self.assertEqual((self.current(), self.answer()), (128, []))
+
+    def test_poll_is_quick_only_while_connecting(self):
+        self.start()
+        self.m.channels(AUDIO)
+        self.stem(64, 0x082BC214)
+        self.assertEqual(self.m.call("stock_volume_sync_wait"), 20)
+        self.run_ms(3100)
+        self.assertEqual(self.m.call("stock_volume_sync_wait"), 100)
+
+    def test_ipod_volume_counts_before_the_control_channel_opens(self):
+        self.connecting()
+        self.run_ms(600)
+        self.set_volume(200)
+        self.assertEqual(self.answer(), [99])
+        self.link()                                         # the same link: nothing is repeated
+        self.run_ms(1500)
+        self.assertEqual((self.current(), self.answer()), (200, []))
+        self.set_volume(128)
+        self.assertEqual(self.answer(), [64])
+
+    def test_stem_counts_before_the_control_channel_opens(self):
+        self.connecting()
+        self.run_ms(200)
+        self.stem(20)
+        self.run_ms(200)
+        self.assertEqual((self.current(), self.answer()), (40, []))
+
+    def test_limit_holds_before_the_control_channel_opens(self):
+        self.connecting()
+        self.m.limit = 191
+        self.run_ms(600)
+        self.set_volume(256)
+        self.assertEqual((self.current(), self.answer()), (191, [94]))
+
+    def test_new_airpods_get_the_volume_once_the_channel_opens(self):
+        self.connecting(known=0)
+        self.run_ms(600)
+        self.stem(20)                                       # could be any headphones
+        self.set_volume(200)
+        self.run_ms(600)
+        self.assertEqual((self.current(), self.answer()), (200, []))
+        self.link()
+        self.run_ms(200)
+        self.assertEqual(self.answer(), [99])
+
+    def test_other_headphones_are_left_alone(self):
+        self.connecting()
+        other = bytes.fromhex("aabbccddeeff")
+        self.m.channels([(s, c, p, other) for s, c, p, _ in AUDIO])
+        self.run_ms(600)
+        self.set_volume(200)
+        self.run_ms(3000)
+        self.assertEqual(self.answer(), [])
+
+    def test_link_lost_before_the_channel_opened(self):
+        self.connecting()
+        self.run_ms(600)
+        self.set_volume(200)
+        self.assertEqual(self.sent, [99])                   # never answered
+        self.m.channels([])
+        self.route(0)
+        self.run_ms(300)
+        self.sent = []
+        self.m.channels([(s, c + 1, p, a) for s, c, p, a in AUDIO])
+        self.route(5)
+        self.run_ms(600)
+        self.set_volume(201)                                # the same step on the AirPods' scale
+        self.assertEqual(self.answer(), [(201 * 127 + 128) // 256])
 
     def set_limit(self, value):
         """Settings > Volume Limit, through the volume manager's own method table."""

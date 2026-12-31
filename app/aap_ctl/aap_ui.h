@@ -12,6 +12,7 @@
 #include "lvgl/lvgl.h"
 #include "hb_aap_shared.h"
 #include "aap_install.h"
+#include "aap_picture.h"
 
 typedef struct {
     void (*set_mode)(int mode);            /* 1 off, 2 noise cancellation, 3 transparency, 4 adaptive */
@@ -38,17 +39,21 @@ typedef void (*aap_bench_log_t)(const char *tag, uint32_t a, uint32_t b);
 int aap_ui_bench_step(uint32_t (*us)(void), aap_bench_log_t log);
 #endif
 
-/* Page-cache bookkeeping for the trace: pictures taken, failed, ms the last one took, biggest free block. */
-/* The device's direct presenter shows rows sy.. of an RGB565 picture on the display.
- * With one registered, scrolling bypasses LVGL's renderer (see aap_ui.c "page cache"). */
-typedef void (*aap_present_t)(const void *pic, int stride, int pic_h, int sy);
+/* Scrolling (see "scrolling" in aap_ui.c). The presenter puts a window of the page's picture on the display. */
+typedef void (*aap_present_t)(const aap_picture_t *pic, int y);
 void aap_ui_set_present(aap_present_t f);
-/* Call after each LVGL frame: while a scroll is in progress, shows the picture. 1 if it drew. */
-int aap_ui_present_tick(void);
+/* Every touch sample goes here first; returns whether LVGL is to see a finger. `us`: microseconds, may wrap. */
+int aap_ui_touch(lv_indev_t *in, int x, int y, int down, uint32_t us);
+/* Call after each LVGL frame: moves the page, or prepares its picture while it is idle. 1 if it drew. */
+int aap_ui_frame(uint32_t us);
+void aap_ui_snap_now(void);                 /* prepares the picture at once, before the page is seen */
+int aap_ui_snap_active(void);               /* 1 while the picture is on screen instead of the live widgets */
+/* For the trace: pictures taken, failed, ms the last one took, its size in bytes. */
+void aap_ui_snap_stats(uint32_t *taken, uint32_t *failed, uint32_t *ms, uint32_t *bytes);
 
-/* 1 while the cached picture is on screen instead of the live widgets (tests). */
-int aap_ui_snap_active(void);
-void aap_ui_snap_stats(uint32_t *taken, uint32_t *failed, uint32_t *last_ms, uint32_t *free_big);
+/* How far the page can still go up, its whole range (0: it does not scroll) and its position; and stop a fling. */
+void aap_ui_scroll_info(int *left, int *range, int *y);
+void aap_ui_scroll_stop(void);
 
 /* Repaint immediately (used after a tap, so the control moves before the AirPods answer). */
 void aap_ui_force(void);

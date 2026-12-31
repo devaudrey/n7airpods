@@ -110,12 +110,12 @@ static inline int avrcp_absolute_volume_response(const uint8_t *p, unsigned n,
     return 1;
 }
 
+/* The answer carries the volume that was really set, which may be rounded: the label is what identifies it. */
 static inline int avrcp_absolute_volume_response_matches(
-    uint32_t expected_cid, uint8_t expected_label, uint8_t expected_volume,
+    uint32_t expected_cid, uint8_t expected_label,
     uint32_t cid, const avrcp_absolute_volume_response_t *response)
 {
-    return response && expected_cid == cid && expected_label == response->label &&
-           expected_volume == response->volume;
+    return response && expected_cid == cid && expected_label == response->label;
 }
 
 static inline int avrcp_absolute_volume_response_packet(

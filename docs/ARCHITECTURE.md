@@ -1,6 +1,6 @@
 # How it works
 
-This document describes the experimental extension workflow. The 1.1.4 workflow instead builds a replacement
+This document describes the experimental extension workflow. The 1.1.5 workflow instead builds a replacement
 resident from `integration/compatible/` and a matching query-based app. It includes the stock-path volume bridge
 and snapshot service. The matching app and resident were tested on one nano. Neither workflow establishes
 compatibility with arbitrary modified residents.
@@ -105,18 +105,23 @@ not publish it until device compatibility and recovery are validated.
 
 The nano's CPU is slow and the framebuffer is uncached, so how the page draws matters more than what it draws.
 
-- The app uses a private 384 KiB LVGL pool and renders directly into the framebuffer to reduce the contiguous
-  allocation needed at launch. This removes the old 405 KiB cached back buffer; live redraws may be slower.
-  The smaller build and its performance have not yet been tested on the device.
-- A full live redraw previously cost 30-34 ms with the cached buffer. When the page is idle it **snapshots
-  itself** as one RGB565 picture, and while you scroll, a small routine (`aap_present565`) copies a window of that
-  picture straight to the display, bypassing LVGL's generic (and slow, about 190 ns per pixel) image blend. A scroll
-  frame previously cost about 8.4 ms with the cached-back-buffer build. When the finger lifts, LVGL takes over again
-  and redraws live.
+- The app uses a private 96 KiB LVGL pool and renders directly into the framebuffer to reduce the contiguous
+  allocation needed at launch. LVGL widgets and libraries the page does not use are left out (`aap_lv_conf.h`).
+- LVGL's object validity check is off. It searched the whole page on every call and took almost half of a redraw.
+- A full live redraw takes 30-55 ms on the device, too long for a scroll step. When the page is idle it **draws itself
+  once** into a picture (`aap_snap.c`), compressed row by row to about 70 KB (`aap_picture.h`). While you scroll,
+  `aap_present_picture` unpacks the visible part straight to the display. If the page changed just before a scroll, the
+  picture is finished as the scroll starts.
+- The page follows the finger and flings by the time that has passed, in fractions of a pixel (`aap_scroll.h`).
+- While something moves, each frame starts with a refresh of the display (`aap_refresh.h`), so that every step is shown
+  equally long. If the display's signal is missing, this turns itself off (`UIREFOFF`).
+- In ARM emulation of the page as a panel, a scroll frame runs about a twelfth of the instructions of the version that
+  redrew it. Smoothness on the device has not been measured yet.
 - Colours are quantised the same way in both paths, so the picture and the live page agree to the pixel.
 - Taps repaint only what changed: setters compare against the current style first, because LVGL repaints on every
   set call even when the value is the same. The selection pill and the switch knob animate over 100-120 ms.
 - The typeface is Inter (an open, screen-first face close to the iOS system font), subset to ASCII.
 
 If you build on this: `UIFRM`, `UIPRES`, `UIREN` and `UISNAP` lines in `./start trace` report the
-frame rate, present cost, render cost and snapshot state.
+frame rate, present cost, render cost and snapshot state. While scrolling, `UIPRES` no longer includes the wait for the
+display; `UIFRM` does.

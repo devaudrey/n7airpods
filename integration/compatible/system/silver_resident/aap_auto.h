@@ -110,7 +110,7 @@ typedef struct {
 
 static inline int auto_file_ok(const auto_file_t *f, unsigned size)
 {
-    return size == sizeof *f && f->magic == AUTO_MAGIC && f->prefs < 4u && f->known < 2u && f->last_here < 2u;
+    return size == sizeof *f && f->magic == AUTO_MAGIC && f->prefs < 8u && f->known < 2u && f->last_here < 2u;
 }
 
 #endif

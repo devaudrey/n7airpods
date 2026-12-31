@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the 1.1.4 app ZIP and developer source ZIP."""
+"""Build the 1.1.5 app ZIP and developer source ZIP."""
 
 import hashlib
 import os
@@ -10,8 +10,8 @@ import sys
 from package_airpods_release import release_environment, write_source_archive
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.1.4"
-RELEASE_EPOCH = "1798603053"
+VERSION = "1.1.5"
+RELEASE_EPOCH = "1798744580"
 NANOAPPS = Path(os.environ.get("NANOAPPS", ROOT / ".nanoapps-compatible")).resolve()
 PREBUILT = ROOT / "build" / f"n7airpods-{VERSION}-prebuilt.zip"
 SOURCE = ROOT / "build" / "packages" / f"n7airpods-{VERSION}-source.zip"

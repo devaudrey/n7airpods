@@ -1,37 +1,31 @@
-/* aap_snap.c — see aap_snap.h. Adapted from LVGL's lv_snapshot.c (MIT licence, LVGL Kft). */
+/* aap_snap.c: see aap_snap.h. Adapted from LVGL's lv_snapshot.c (MIT licence, LVGL Kft). */
 #include "aap_snap.h"
 #include "src/core/lv_refr_private.h"
 #include "src/display/lv_display_private.h"
 
-lv_draw_buf_t *aap_snap_create(lv_obj_t *obj)
+#define STRIP 24
+
+static aap_picture_t s_picture;
+static lv_obj_t *s_obj;
+
+const aap_picture_t *aap_snap_picture(void) { return &s_picture; }
+
+void aap_snap_begin(lv_obj_t *obj)
 {
+    s_obj = obj;
+    picture_start(&s_picture);
     lv_obj_update_layout(obj);
-    int32_t w = lv_obj_get_width(obj), h = lv_obj_get_height(obj);
-    if (w <= 0 || h <= 0) return NULL;
-    return lv_draw_buf_create((uint32_t)w, (uint32_t)h, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
 }
 
-lv_result_t aap_snap_take(lv_obj_t *obj, lv_draw_buf_t *draw_buf)
+static void draw_strip(lv_obj_t *obj, lv_draw_buf_t *draw_buf, const lv_area_t *strip)
 {
-    if (!obj || !draw_buf) return LV_RESULT_INVALID;
-
-    lv_obj_update_layout(obj);
-    int32_t w = lv_obj_get_width(obj), h = lv_obj_get_height(obj);
-    if (w <= 0 || h <= 0) return LV_RESULT_INVALID;
-    if (!lv_draw_buf_reshape(draw_buf, LV_COLOR_FORMAT_UNKNOWN, (uint32_t)w, (uint32_t)h, LV_STRIDE_AUTO))
-        return LV_RESULT_INVALID;
-
-    lv_area_t area;
-    lv_obj_get_coords(obj, &area);
+    lv_area_t area = *strip;
     lv_draw_buf_clear(draw_buf, NULL);                       /* black: the page background */
 
     lv_layer_t layer;
     lv_layer_init(&layer);
     layer.draw_buf = draw_buf;
-    layer.buf_area.x1 = area.x1;
-    layer.buf_area.y1 = area.y1;
-    layer.buf_area.x2 = area.x1 + w - 1;
-    layer.buf_area.y2 = area.y1 + h - 1;
+    layer.buf_area = area;
     layer.color_format = LV_COLOR_FORMAT_RGB565;
     layer._clip_area = area;
     layer.phy_clip_area = area;
@@ -57,5 +51,21 @@ lv_result_t aap_snap_take(lv_obj_t *obj, lv_draw_buf_t *draw_buf)
 
     lv_draw_unit_send_event(NULL, LV_EVENT_SCREEN_LOAD_START, &layer);
     lv_draw_unit_send_event(NULL, LV_EVENT_CHILD_DELETED, &layer);
-    return LV_RESULT_OK;
+}
+
+int aap_snap_step(void)
+{
+    lv_area_t area;
+    lv_obj_get_coords(s_obj, &area);
+    int w = (int)lv_area_get_width(&area), h = (int)lv_area_get_height(&area), ok = 1;
+    if (w <= 0 || h <= 0 || h > PICTURE_ROWS) return -1;
+    lv_draw_buf_t *buf = lv_draw_buf_create((uint32_t)w, STRIP, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+    if (!buf) return -1;
+    area.y1 += s_picture.rows;
+    area.y2 = area.y1 + STRIP - 1;
+    draw_strip(s_obj, buf, &area);
+    for (int y = 0; ok && y < STRIP && s_picture.rows < h; y++)
+        ok = picture_add(&s_picture, (const uint16_t *)(const void *)(buf->data + (uint32_t)y * buf->header.stride), w);
+    lv_draw_buf_destroy(buf);
+    return !ok ? -1 : s_picture.rows >= h;
 }

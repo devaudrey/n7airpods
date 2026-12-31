@@ -10,6 +10,43 @@ index 4322cd9..8bd1fde 100644
      $(SDK_DIR)/hb_screenshot.c \
      $(SDK_DIR)/hb_heap.c \
      $(SDK_DIR)/hb_record.c \
+diff --git a/sdk/hb_app_bundle.c b/sdk/hb_app_bundle.c
+index 1f2954c..c542333 100644
+--- a/sdk/hb_app_bundle.c
++++ b/sdk/hb_app_bundle.c
+@@ -48,6 +48,8 @@ static const hb_app_section_t *hb__find_section(const uint8_t *b,
+     return 0;
+ }
+ 
++int (*hb_app_home_hidden)(const char *sbid);
++
+ int hb_app_register_pack(const void *pack_v, void *(*alloc)(uint32_t size),
+                          void (*trace)(const char *, uint32_t, uint32_t),
+                          hb_app_launch_t *out_apps, int max,
+@@ -189,7 +191,8 @@ int hb_app_register_pack(const void *pack_v, void *(*alloc)(uint32_t size),
+                 files && files[a].standalone ? files[a].folder : name);
+             hb_silver_icon_set_hash((int)a, files ? files[a].icon_hash : 0,
+                                    files ? files[a].standalone : 0);
+-            hb_silver_home_add_item(sbid, (int)hdr->label_id, (int)icon_id);
++            if (!hb_app_home_hidden || !hb_app_home_hidden(sbid))
++                hb_silver_home_add_item(sbid, (int)hdr->label_id, (int)icon_id);
+         }
+ 
+         L = &out_apps[count];
+diff --git a/sdk/hb_app_bundle.h b/sdk/hb_app_bundle.h
+index e5a366c..081aea9 100644
+--- a/sdk/hb_app_bundle.h
++++ b/sdk/hb_app_bundle.h
+@@ -100,6 +100,9 @@ typedef struct {
+  * re-deploy so taps keep working without a reboot. out_apps is always filled.
+  */
+ struct hb_app_files;
++/* Set before registering: nonzero = this app gets no icon on Home (it stays installed and can be launched). */
++extern int (*hb_app_home_hidden)(const char *sbid);
++
+ /* register_to_os: 0 = routing only, 1 = initial registration, 2 = live refresh. */
+ int hb_app_register_pack(const void *pack, void *(*alloc)(uint32_t size),
+                          void (*trace)(const char *, uint32_t, uint32_t),
 diff --git a/sdk/hb_fs.c b/sdk/hb_fs.c
 index 91fca8c..f787ea4 100644
 --- a/sdk/hb_fs.c
@@ -595,7 +632,7 @@ index 0fbb38c..a26efaa 100755
              setup_firmware(tr)
              loader = tr.loader_bundle
 diff --git a/system/silver_resident/Makefile b/system/silver_resident/Makefile
-index 4f48c42..6c50cf3 100644
+index 4f48c42..568f016 100644
 --- a/system/silver_resident/Makefile
 +++ b/system/silver_resident/Makefile
 @@ -4,10 +4,21 @@
@@ -603,7 +640,7 @@ index 4f48c42..6c50cf3 100644
  # block; the stub zeroes it before calling payload_entry.
  APP_NAME := silver_resident
 -SRCS     := silver_resident.c bluetooth_fix.c dock_fix.c earpods.c ../../sdk/hb_app_catalog.c \
-+SRCS     := silver_resident.c home_snapshot_impl.c home_snapshot_lifecycle.c bluetooth_fix.c dock_fix.c earpods.c btlog.c airpods_volume_sync.c did_spoof.c \
++SRCS     := silver_resident.c home_snapshot_impl.c home_snapshot_lifecycle.c bluetooth_fix.c dock_fix.c earpods.c btlog.c airpods_volume_sync.c airpods_panel.c did_spoof.c \
 +            aap_transport.c aap_le.c aes128.c ../../sdk/hb_app_catalog.c \
 +            ../../sdk/hb_home_snapshot.c \
              bt_serial.c bt_link.c bt_rfcomm.c bt_sdp.c
@@ -622,7 +659,7 @@ index 4f48c42..6c50cf3 100644
  # Match hb_app.mk's default root even if the environment exports BUILD.
  # Keep the opt-in image separate under an explicit command-line root too.
 diff --git a/system/silver_resident/compat_fixes.h b/system/silver_resident/compat_fixes.h
-index 9211679..edd07df 100644
+index 9211679..7855392 100644
 --- a/system/silver_resident/compat_fixes.h
 +++ b/system/silver_resident/compat_fixes.h
 @@ -1,6 +1,10 @@
@@ -636,7 +673,7 @@ index 9211679..edd07df 100644
  /* 0 = stock bytes did not match (or opted out); 1 = applied; 2 = already applied. */
  int hb_bluetooth_fix(void);
  int hb_dock_fix(void);
-@@ -9,4 +13,39 @@ void hb_dock_ui_poll(void);
+@@ -9,4 +13,40 @@ void hb_dock_ui_poll(void);
  int hb_earpods_fix(void);
  void hb_earpods_ui_poll(void);
  
@@ -660,6 +697,7 @@ index 9211679..edd07df 100644
 +int stock_volume_sync_init(int earpods_volume_hooked);
 +void stock_volume_sync_record(const uint32_t *frame);
 +void stock_volume_sync_poll(void);
++uint32_t stock_volume_sync_wait(void);
 +int stock_volume_sync_allow_route(uint32_t route);
 +uint32_t stock_volume_sync_limit(void *manager, uint32_t route, uint32_t volume);
 +void aap_volume_sync_local_set(void *manager, uint32_t route);
@@ -677,7 +715,7 @@ index 9211679..edd07df 100644
 +
  #endif
 diff --git a/system/silver_resident/earpods.c b/system/silver_resident/earpods.c
-index da9bbc6..0f90e46 100644
+index da9bbc6..33cbc44 100644
 --- a/system/silver_resident/earpods.c
 +++ b/system/silver_resident/earpods.c
 @@ -116,7 +116,7 @@ static volatile uint8_t s_unplug_pause_req;  /* pause the MediaPlayer from a saf
@@ -706,7 +744,7 @@ index da9bbc6..0f90e46 100644
      return r;
  }
  
-@@ -475,6 +478,7 @@ static void earpods_task(void)
+@@ -475,10 +478,11 @@ static void earpods_task(void)
      int8_t held = 0;
      uint32_t next_rep = 0, held_since = 0;
      for (;;) {
@@ -714,15 +752,21 @@ index da9bbc6..0f90e46 100644
          hb_dock_ui_poll();
          if (s_unplug_pause_req) { s_unplug_pause_req = 0; mp_pause(); }
          int live = s_audio_ready && s_mb_routed && acc_is_earpods() && *(volatile uint8_t *)ACC_STATE_BYTE == 4u;
+-        if (!live) { inited = 0; held = 0; s_btn_bits = 0; SLEEP_MS(100u); continue; }
++        if (!live) { inited = 0; held = 0; s_btn_bits = 0; SLEEP_MS(stock_volume_sync_wait()); continue; }
+         if (!inited) {
+             int ok = cs46_1(0x10u, 0x0bu, 0x20u);                     /* HpDetectCtrl */
+             if (ok) { ok = cs46(0x10u, 0xe1u, 0, 0u); SLEEP_MS(8u); }
 diff --git a/system/silver_resident/silver_resident.c b/system/silver_resident/silver_resident.c
-index 0d6060c..b8d81c0 100644
+index 0d6060c..c2b074f 100644
 --- a/system/silver_resident/silver_resident.c
 +++ b/system/silver_resident/silver_resident.c
-@@ -41,10 +41,17 @@
+@@ -41,10 +41,18 @@
  #include "hb_app_bundle.h"
  #include "hb_app_catalog.h"
  #include "hb_shared.h"
 +#include "hb_aap_shared.h"
++#include "airpods_panel.h"
 +#include "hb_extension.h"
  #include "hb_nettest.h"
  #include "hb_sysfx.h"
@@ -736,7 +780,7 @@ index 0d6060c..b8d81c0 100644
  
  /* ---- netd: Bluetooth tethering daemon (system/netd) -------------------------
   * Loaded from /Library/netd.hbapp the first time an app asks for networking and
-@@ -235,11 +242,44 @@ static void hb_report_launch_memory(uint32_t app_id, uint32_t result)
+@@ -235,11 +243,46 @@ static void hb_report_launch_memory(uint32_t app_id, uint32_t result)
   * trace logger). hb_shared points here from the first line of payload_entry. */
  static hb_shared_t s_shared;
  
@@ -753,6 +797,8 @@ index 0d6060c..b8d81c0 100644
 +    else if (service_id == HB_EXTENSION_AAP_SERVICE &&
 +             s_shared.aap_magic == HB_AAP_SHARED_MAGIC)
 +        service = s_shared.aap_state;
++    else if (service_id == HB_AAP_PANEL_SERVICE)
++        service = airpods_panel_service();
 +
 +    if (service &&
 +        tag_address >= 0x08000000u && tag_address <= 0x0c000000u - 8u &&
@@ -781,7 +827,18 @@ index 0d6060c..b8d81c0 100644
  
  /* The trace ring lives in our .bss and is published through the C6/98 boot
   * report for host reads. On the next boot, entry can also find
-@@ -1406,14 +1446,31 @@ static void hb_install_custom_draw(void *view)
+@@ -414,7 +457,9 @@ static int hb_posttouch_hook(void *self)
+     s_shared.touch_snap.magic = HB_TOUCH_SNAP_MAGIC;
+     hb_dock_ui_poll();
+     hb_earpods_ui_poll();
+-    return ((posttouch_t)TRAMP(s_posttouch_tramp))(self);
++    r = ((posttouch_t)TRAMP(s_posttouch_tramp))(self);
++    airpods_panel_touch(mb[1], mb[2], mb[3]);   /* a swipe down from the top opens the AirPods page */
++    return r;
+ }
+ 
+ /* System-wide screenshot on triple-click Home.
+@@ -1406,14 +1451,31 @@ static void hb_install_custom_draw(void *view)
  #define GLVIEW_CTX_OFF      0x260u        /* the GL view's context field                */
  
  static uint32_t s_gl_frame;
@@ -815,7 +872,7 @@ index 0d6060c..b8d81c0 100644
  #ifdef HB_COVERFLOW
      MusicChild *child = hb_music_child(view);
      if (child) {
-@@ -1611,6 +1668,14 @@ static void templ_hook(void *self, void *holder, int tt, int b)
+@@ -1611,6 +1673,14 @@ static void templ_hook(void *self, void *holder, int tt, int b)
                  ((show1_t)(A_VIEW_PARENTSHOW | 1u))(*slot, 1);
                  ((show1_t)(A_ZORDER_RAISE | 1u))((char *)*slot + VIEW_ZORDER_OFF, 1);
                  ((gfx0_t)(A_VIEW_INVAL | 1u))(*slot);
@@ -830,7 +887,7 @@ index 0d6060c..b8d81c0 100644
                  hb_trace_log("TMPLREU ", (uint32_t)(uintptr_t)*slot, (uint32_t)gl);
              } else if (gl) {
                  /* a real GL view filling the whole 240x432 canvas — hardware GL
-@@ -1653,8 +1718,14 @@ static void templ_hook(void *self, void *holder, int tt, int b)
+@@ -1653,8 +1723,31 @@ static void templ_hook(void *self, void *holder, int tt, int b)
  #define APP_DISK_PATH  "/Library/AllApps.pack"          /* installed app manifest on disk */
  #endif
  #define DEVCOLOR_PATH  "/Library/devcolor"      /* optional colour override index */
@@ -838,14 +895,31 @@ index 0d6060c..b8d81c0 100644
  static hb_app_launch_t g_launch[HB_MAX_APPS];
  static int             g_launch_count;
 +
++/* The AirPods app can be kept off the Home Screen: a swipe down from the top opens it. */
++#define AIRPODS_SBID "hb.aap_ctl"
++int hb_aap_home_hidden(void);           /* aap_transport.c: what the user wants */
++static uint8_t s_airpods_hidden;        /* what the Home Screen shows */
++
++static int hb_airpods_hidden(const char *sbid)
++{
++    const char *p = AIRPODS_SBID;
++    if (!s_airpods_hidden) return 0;
++    while (*p && *p == *sbid) { p++; sbid++; }
++    return !*p && !*sbid;
++}
++
 +static const char *hb_registered_snapshot_id(uint32_t index)
 +{
-+    return index < (uint32_t)g_launch_count ? g_launch[index].sbid : 0;
++    /* A layout is checked against these: leave out the app that is kept off the Home Screen. */
++    uint32_t i;
++    for (i = 0; i < (uint32_t)g_launch_count; i++)
++        if (!hb_airpods_hidden(g_launch[i].sbid) && !index--) return g_launch[i].sbid;
++    return 0;
 +}
  static uint32_t        s_resident_version;
  static void           *s_live_pack, *s_retired_pack;
  static hb_app_files_t   s_files[HB_MAX_APPS], s_next_files[HB_MAX_APPS];
-@@ -1679,6 +1750,14 @@ static void hb_app_executable_path(char path[96], const hb_app_launch_t *L,
+@@ -1679,6 +1772,14 @@ static void hb_app_executable_path(char path[96], const hb_app_launch_t *L,
      path[i] = 0;
  }
  
@@ -860,7 +934,7 @@ index 0d6060c..b8d81c0 100644
  /* Load on first launch, retaining published bytes until unload/live refresh. */
  static int hb_ensure_app_executable(int slot, const hb_app_launch_t *L)
  {
-@@ -1693,10 +1772,10 @@ static int hb_ensure_app_executable(int slot, const hb_app_launch_t *L)
+@@ -1693,10 +1794,10 @@ static int hb_ensure_app_executable(int slot, const hb_app_launch_t *L)
      /* No extra free-block check here: the SDK loader does it (image + 256 KB
       * against the largest block) and logs HEAVYNO; a second, stricter gate
       * here would refuse images that fit. */
@@ -875,7 +949,7 @@ index 0d6060c..b8d81c0 100644
      hb_trace_log("APPLAZY ", (uint32_t)slot,
                   (uint32_t)(uintptr_t)s_app_entry[slot]);
      if (!s_app_entry[slot])
-@@ -1953,7 +2032,11 @@ static int hb_refresh_apps(int returning_home)
+@@ -1953,7 +2054,11 @@ static int hb_refresh_apps(int returning_home)
              hb_silver_icon_refresh();
              hb_silver_home_reload();
          }
@@ -888,7 +962,7 @@ index 0d6060c..b8d81c0 100644
      }
      const uint32_t *off = (const uint32_t *)((const uint8_t *)next + 12u);
      for (i = 0; i < (uint32_t)g_launch_count; i++) {
-@@ -1979,10 +2062,42 @@ static int hb_refresh_apps(int returning_home)
+@@ -1979,10 +2084,42 @@ static int hb_refresh_apps(int returning_home)
      hb_boot_report(BOOT_REPORT_FAILMASK_OFFSET, 0);
      hb_boot_report(BOOT_REPORT_APP_COUNT_OFFSET, (uint32_t)g_launch_count);
      hb_trace_log("APPREF  ", (uint32_t)g_launch_count, 0);
@@ -931,7 +1005,7 @@ index 0d6060c..b8d81c0 100644
  /* Let the USB/navigation message finish, including cached-view teardown,
   * before rebuilding Home. A one-shot timer posts back to the Home controller's
   * UI message queue; no UI mutation runs on the timer/USB task. */
-@@ -2001,6 +2116,60 @@ static void hb_schedule_app_refresh(void *self)
+@@ -2001,6 +2138,60 @@ static void hb_schedule_app_refresh(void *self)
      ((timer1_t)(A_TIMER_START | 1u))(s_refresh_timer);
  }
  
@@ -992,19 +1066,56 @@ index 0d6060c..b8d81c0 100644
  /* Cohesive Pre-Desktop Auto-Boot for iOS (/iOS/.autoboot):
   * Runs on initial boot BEFORE hb_app_register_pack() / Home desktop render so
   * RetailOS's exact device-color Apple boot logo stays frozen on screen with
-@@ -2099,6 +2268,11 @@ static void hb_try_autolaunch(void *self)
+@@ -2096,9 +2287,48 @@ static void hb_try_autolaunch(void *self)
+     }
+ }
+ 
++/* Follow the switch on the AirPods page, once the user is back on Home. 1 = still to be done. */
++static int hb_airpods_icon_step(void *home)
++{
++    int hidden = hb_aap_home_hidden(), i;
++    if (hidden == s_airpods_hidden || !s_apps_loaded || !s_live_pack) return 0;
++    if (s_refreshing || s_refresh_pending || s_cur_app_id || s_home_snapshot.active ||
++        hb_silver_history_settled_top() != home) return 1;
++    s_refreshing = 1;                   /* file access lets other Home work in */
++    s_airpods_hidden = (uint8_t)hidden;
++    if (hidden) {
++        i = hb_home_remove_icon(AIRPODS_SBID);
++        hb_trace_log("AAPICON ", 0, (uint32_t)i);
++    } else {
++        const uint32_t *off = (const uint32_t *)((const uint8_t *)s_live_pack + 12u);
++        hb_home_set_hidden(0);
++        for (i = 0; i < g_launch_count; i++) {
++            const hb_app_bundle_t *b = (const hb_app_bundle_t *)((const uint8_t *)s_live_pack + off[i]);
++            const char *a = AIRPODS_SBID, *p = (const char *)b + b->sbid_off;
++            while (*a && *a == *p) { a++; p++; }
++            if (*a || *p) continue;
++            hb_silver_home_ensure_capacity(1);
++            hb_silver_home_add_item(AIRPODS_SBID, (int)b->label_id, (int)g_launch[i].icon_id);
++            hb_silver_home_trim_pages();
++            hb_silver_home_reload();
++            break;
++        }
++        hb_trace_log("AAPICON ", 1u, (uint32_t)i);
++    }
++    s_refreshing = 0;
++    return 0;
++}
++
  __attribute__((section(".text.hook"), used, noinline))
  static int hb_home_message_hook(void *self, void *msg)
  {
 +    if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG &&
 +        *(void **)((char *)msg + 8u) == (void *)s_aap_timer) {
-+        hb_aap_timer_start(hb_aap_background_poll());
++        uint32_t delay = hb_aap_background_poll();
++        hb_aap_timer_start(hb_airpods_icon_step(self) ? 200u : delay);
 +        return 1;
 +    }
++    if (airpods_panel_message(msg)) return 1;
  #ifdef HB_COVERFLOW
      if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG &&
          cf_music_watch_fired(&s_music_watch, self, *(void **)((char *)msg + 8u)))
-@@ -2110,6 +2284,16 @@ static int hb_home_message_hook(void *self, void *msg)
+@@ -2110,6 +2340,16 @@ static int hb_home_message_hook(void *self, void *msg)
              s_refresh_pending = 0;
              if (hb_refresh_apps(1))
                  hb_try_autolaunch(self);
@@ -1021,7 +1132,7 @@ index 0d6060c..b8d81c0 100644
          }
          return 1;
      }
-@@ -2161,6 +2345,8 @@ static int rawmsg_hook(void *self, void *msg)
+@@ -2161,6 +2401,8 @@ static int rawmsg_hook(void *self, void *msg)
  #endif
      if (r == HB_SILVER_RAWMSG_CLAIMED) {
          if (!hb_refresh_apps(0)) return 1;
@@ -1030,7 +1141,7 @@ index 0d6060c..b8d81c0 100644
          /* ev = "sbitem.<sbid>.clicked"; sbid ("hb.<folder>") begins after "sbitem."
           * (7 chars) and runs to ".clicked". Match it against the registry by sbid
           * STRING (never a numeric index) — an app keeps its identity + home-screen
-@@ -2197,6 +2383,7 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2197,6 +2439,7 @@ static int action_hook(void *self, const char *name, void *msg)
      /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
       * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
      bt_serial_poll();
@@ -1038,7 +1149,7 @@ index 0d6060c..b8d81c0 100644
  
      /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
       * the verified 39A10023 stock prologue, then point the firmware entry at our
-@@ -2211,6 +2398,15 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2211,6 +2454,15 @@ static int action_hook(void *self, const char *name, void *msg)
          hb_trace_log("DOCKFIX ", (uint32_t)dock_fix, 0);
          hb_boot_report(0x154u, (uint32_t)bt_fix);
          hb_boot_report(0x158u, (uint32_t)dock_fix);
@@ -1054,7 +1165,7 @@ index 0d6060c..b8d81c0 100644
          hb_silver_patch_function_stock(ADDR_GETRESOURCE, (void *)&getres_hook,
                                         s_getres_tramp,
                                         GETRES_STOCK, sizeof GETRES_STOCK);
-@@ -2260,6 +2456,10 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2260,6 +2512,10 @@ static int action_hook(void *self, const char *name, void *msg)
          save_last_trace();
          int earpods_fix = hb_earpods_fix();
          hb_trace_log("EARPODS ", (uint32_t)earpods_fix, 0);
@@ -1065,7 +1176,7 @@ index 0d6060c..b8d81c0 100644
      }
  
      /* (3) Once per boot: register every app from the on-disk .app PACK. The pack
-@@ -2276,7 +2476,10 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2276,7 +2532,10 @@ static int action_hook(void *self, const char *name, void *msg)
           * those reads share hb_fs's deliberately single-operation cache. */
          char dc[4] = {0};
          int dc_idx = -1;
@@ -1077,15 +1188,18 @@ index 0d6060c..b8d81c0 100644
              dc[0] >= '0' && dc[0] <= '9') {
              dc_idx = dc[0] - '0';
              if (dc[1] >= '0' && dc[1] <= '9')
-@@ -2306,6 +2509,7 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2306,6 +2565,10 @@ static int action_hook(void *self, const char *name, void *msg)
               * not held), pivot straight into iOS BEFORE registering Home items so
               * RetailOS's exact device-color Apple boot logo stays untouched on screen. */
              hb_try_preboot_ios(pack, s_files, dc_idx);
 +            home_snapshot_prepare(&s_home_snapshot);
++            s_airpods_hidden = (uint8_t)hb_aap_home_hidden();
++            hb_home_set_hidden(s_airpods_hidden ? AIRPODS_SBID : 0);
++            hb_app_home_hidden = &hb_airpods_hidden;
              g_launch_count = hb_app_register_pack(pack,
                                  hb_os_alloc,    /* nothrow; every callee NULL-checks */
                                  (void (*)(const char *, uint32_t, uint32_t))&hb_trace_log,
-@@ -2331,6 +2535,14 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2331,6 +2594,14 @@ static int action_hook(void *self, const char *name, void *msg)
          if (dc_idx >= 0)
              hb_trace_log("DEVCOLOR", (uint32_t)dc_idx,
                           (uint32_t)hb_devcolor_get());
@@ -1100,15 +1214,16 @@ index 0d6060c..b8d81c0 100644
          s_refreshing = 0;
          if (hb_fs_exists("/Apps/.autolaunch"))
              hb_schedule_app_refresh(self);
-@@ -2344,6 +2556,7 @@ static int action_hook(void *self, const char *name, void *msg)
+@@ -2344,6 +2615,8 @@ static int action_hook(void *self, const char *name, void *msg)
              hb_schedule_app_refresh(self);
          }
      }
 +    hb_aap_timer_bind(self);
++    airpods_panel_bind(self, s_shared.aap_state);
      if (name) {
          const char *p = name, *want = "NanoAppsInitialize";
          while (*want && *want == *p) { want++; p++; }
-@@ -3394,6 +3607,14 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
+@@ -3394,6 +3667,14 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
      s_shared.magic   = HB_SHARED_MAGIC;
      s_shared.version = HB_SHARED_VERSION;
      s_shared.trace   = hb_trace_log;
@@ -1123,7 +1238,7 @@ index 0d6060c..b8d81c0 100644
      s_shared.screenshot_mode = 1;      /* default Screenshot; the app sets mode 0/1/2 */
      s_shared.net.get   = hb_net_get;
      s_shared.net.magic = HB_NET_SLOT_MAGIC;
-@@ -3403,6 +3624,7 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
+@@ -3403,6 +3684,7 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
      s_shared.bt.get   = bt_serial_api;
      s_shared.bt.magic = HB_BT_SLOT_MAGIC;
      hb_shared = &s_shared;
@@ -1131,7 +1246,7 @@ index 0d6060c..b8d81c0 100644
  
      /* Find the previous boot's ring (DRAM survives a panic reboot) before our
       * own ring is stamped; action_hook writes the copy to disk. */
-@@ -3423,11 +3645,15 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
+@@ -3423,11 +3705,15 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
          s_prev_found = 1;
      }
      hb_trace_attach(s_trace_ring, seq + 1u);

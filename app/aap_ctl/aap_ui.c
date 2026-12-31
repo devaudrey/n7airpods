@@ -18,6 +18,8 @@
 #include "aap_icons.h"
 #include "aap_font.h"
 #include "aap_snap.h"
+#include "aap_scroll.h"
+#include "src/core/lv_refr_private.h"
 #define NC2_BENCH (AF_CASE | AF_EAR_DETECT | AF_PRESS_HOLD | AF_NC_MODES | AF_ONE_BUD_NC | AF_ADAPTIVE | AF_CONV_AWARE | AF_CASE_TONE)
 #include <string.h>
 
@@ -137,17 +139,19 @@ static void set_hh(lv_obj_t *o, int h) { if (lv_obj_get_style_height(o, LV_PART_
 static void set_pos(lv_obj_t *o, int x, int y) { if (lv_obj_get_style_x(o, LV_PART_MAIN) != x || lv_obj_get_style_y(o, LV_PART_MAIN) != y) lv_obj_set_pos(o, x, y); }
 
 /* ------------------------------------------------------------------ widgets ---- */
-#define NTG 3
-#define ID_PREF_EAR (-1)               /* not a control of the AirPods: this iPod's own setting */
+#define NTG 4
+#define ID_PREF_EAR (-1)               /* not controls of the AirPods: this iPod's own settings */
+#define ID_PREF_HOME (-2)
 static const struct { const char *label; int id; uint16_t feat; } TG[NTG] = {
     { "Automatic Ear Detection",      ID_PREF_EAR,     AF_EAR_DETECT },
     { "Conversation Awareness",       CTL_CONV_DETECT, AF_CONV_AWARE },
     { "Noise Cancellation with One AirPod", CTL_ONE_BUD_NC,  AF_ONE_BUD_NC },
+    { "App on Home Screen",           ID_PREF_HOME,    0 },
 };
 
 static struct {
     /* the page */
-    lv_obj_t *page, *content, *snap;     /* page scrolls; content holds the widgets; snap is its cached picture */
+    lv_obj_t *page, *content;     /* page scrolls; content holds the widgets */
     lv_obj_t *title, *model;
     lv_obj_t *col[3], *dim[3], *fill[3], *pct[3], *bolt[3], *cap[3];
     lv_obj_t *img[3], *fb[3];               /* the picture, and the drawn stand-in used when a model has none */
@@ -309,7 +313,7 @@ static void on_seg(lv_event_t *e)
 static unsigned prefs_now(void)
 {
     uint32_t v = s_t->req_prefs ? s_t->req_prefs : s_t->prefs;
-    return v & (PREF_EAR_DETECT | PREF_AUTO_CONNECT);
+    return v & (PREF_EAR_DETECT | PREF_AUTO_CONNECT | PREF_HOME_HIDDEN);
 }
 
 static void on_con(lv_event_t *e)
@@ -324,8 +328,9 @@ static void on_row(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     if (!s_t || !s_t->cid || i < 0 || i >= NTG) return;
-    if (TG[i].id == ID_PREF_EAR) {
-        if (s_ops && s_ops->set_prefs) s_ops->set_prefs(prefs_now() ^ PREF_EAR_DETECT);
+    if (TG[i].id < 0) {
+        if (s_ops && s_ops->set_prefs)
+            s_ops->set_prefs(prefs_now() ^ (TG[i].id == ID_PREF_EAR ? PREF_EAR_DETECT : PREF_HOME_HIDDEN));
         refresh();
         return;
     }
@@ -335,111 +340,120 @@ static void on_row(lv_event_t *e)
     refresh();
 }
 
-/* ------------------------------------------------------------------ page cache ----
- * Scrolling used to redraw the whole page on every step (26-37 ms per frame measured on the device). The
- * page is static between taps, so it is drawn once into an RGB565 picture (aap_snap.c) while it is idle,
- * and while a drag or a fling is in progress that picture is shown instead of the live widgets: each step
- * is then one image blit. When the scroll ends the live widgets are shown again (same pixels), so taps and
- * presses always hit the real thing. If the picture is not ready (or there was no memory for it) the page
- * simply scrolls live as before. */
-static lv_draw_buf_t *s_snap;
+/* ------------------------------------------------------------------ scrolling ----
+ * Redrawing the page takes 30 to 55 ms on the device, far too long for every step of a scroll. It does not change
+ * between taps, so it is drawn once, while it is idle, into a compressed picture (aap_snap.c). While a drag or a fling
+ * moves the page (aap_scroll.h), LVGL is told not to draw and the app shows that picture. At rest the display already
+ * shows what LVGL would draw, so the live widgets only have to be moved into place. If the page changed just before, the
+ * picture is finished at the second step, once what was pressed is let go and no switch is moving: one short stop instead of a whole scroll at 20
+ * to 30 frames a second. Without a picture (it does not fit) the page scrolls live. */
 static uint8_t s_snap_ok;            /* the picture shows what the live page shows */
+static uint8_t s_snap_part;          /* it is being drawn, a few strips a frame */
+static uint8_t s_snap_failed;        /* it does not fit; tried again when the page changes */
 static uint8_t s_snap_on;            /* the picture is on screen instead of the live widgets */
+static uint8_t s_shown;              /* the page, not the empty state */
 static uint32_t s_snap_dirty_ms;     /* when the live page last changed */
-static struct { uint32_t taken, failed, last_ms, free_big; } SN;
-
-/* How the picture reaches the screen while scrolling:
- *   fast (a presenter was registered, the device): LVGL is told not to draw (invalidation off) and the
- *     app's post-render hook writes the picture straight to the display with aap_ui_present_tick(): a
- *     tight RGB565 -> XRGB8888 loop (LVGL's own blend of that pair is ~190 ns per pixel).
- *   image swap (no presenter, the desktop preview): the picture is an lv_image over the hidden live widgets. */
+static struct { uint32_t taken, failed, ms; } SN;
 static aap_present_t s_present;
+static aap_scroll_t s_scroll;
 static int s_fast_y;                 /* scroll position last presented */
+static uint8_t s_live_steps;         /* 1 = this scroll has made a step without the picture */
 void aap_ui_set_present(aap_present_t f) { s_present = f; }
 
-/* Hand the display back to LVGL: the live page is drawn again, once, in full. */
-static void snap_release(void)
+static int page_y(void) { return (int)lv_obj_get_scroll_y(U.page); }
+static int page_range(void)
+{
+    int r = lv_obj_has_flag(U.page, LV_OBJ_FLAG_HIDDEN) ? 0 : page_y() + (int)lv_obj_get_scroll_bottom(U.page);
+    return r > 0 ? r : 0;
+}
+
+static void scroll_begin(void)
+{
+    if (!s_snap_ok || !s_present || s_snap_on) return;
+    s_snap_on = 1; s_fast_y = -1;
+    lv_inv_area(lv_display_get_default(), NULL);        /* nothing still waiting to be drawn may cover the picture */
+    lv_display_enable_invalidation(lv_display_get_default(), false);
+}
+
+static void scroll_end(void)
 {
     if (!s_snap_on) return;
+    lv_obj_scroll_to_y(U.page, scroll_px(&s_scroll), LV_ANIM_OFF);
     s_snap_on = 0;
-    if (s_present) {
-        lv_display_enable_invalidation(lv_display_get_default(), true);
-        lv_obj_invalidate(lv_screen_active());
-    } else {
-        set_hidden(U.snap, 1);
-        set_hidden(U.content, 0);
-    }
+    lv_display_enable_invalidation(lv_display_get_default(), true);
+    if (!s_snap_ok) lv_obj_invalidate(lv_screen_active());
 }
 
-static void on_scroll(lv_event_t *e)
+int aap_ui_touch(lv_indev_t *in, int x, int y, int down, uint32_t us)
 {
-    if (lv_event_get_code(e) == LV_EVENT_SCROLL_BEGIN) {
-        if (s_snap_ok && s_snap && !s_snap_on) {
-            s_snap_on = 1;
-            if (s_present) {
-                s_fast_y = -1;
-                lv_display_enable_invalidation(lv_display_get_default(), false);
-            } else {
-                lv_image_set_src(U.snap, s_snap);
-                set_hidden(U.snap, 0);
-                set_hidden(U.content, 1);
-            }
-        }
-    } else {
-        snap_release();
+    int was = s_scroll.state;
+    if (was == SCROLL_IDLE) {
+        if (!down) return 0;
+        scroll_reset(&s_scroll, page_y(), page_range());
     }
+    if (scroll_touch(&s_scroll, x, y, down, us) && was == SCROLL_PRESS) {
+        lv_indev_wait_release(in);                                  /* what was pressed is let go without a click */
+        s_live_steps = 0;
+        scroll_begin();
+    }
+    return s_scroll.state == SCROLL_PRESS;
 }
 
-/* Called after every LVGL frame by the app: while a scroll is in progress, show the picture at the
- * current scroll position. Returns 1 if it drew. */
-int aap_ui_present_tick(void)
+/* Draws strips of the picture for at most `budget` ms. */
+static void snap_work(uint32_t budget)
 {
-    if (!s_snap_on || !s_present || !s_snap) return 0;
-    int y = (int)lv_obj_get_scroll_y(U.page);
-    if (y == s_fast_y) return 0;
-    s_fast_y = y;
-    s_present(s_snap->data, (int)s_snap->header.stride, (int)s_snap->header.h, y);
-    return 1;
-}
-
-/* Called every update: once the page has been still for a moment, draw it into the picture. */
-static void snap_maintain(uint32_t now, int shown)
-{
-    if (s_snap_on) {                                                /* safety net: SCROLL_END always arrives, but never leave LVGL muted */
-        static int wd_y; static uint32_t wd_ms;
-        int y = (int)lv_obj_get_scroll_y(U.page);
-        lv_indev_t *in = lv_indev_get_next(NULL);
-        int down = in && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED;
-        if (y != wd_y || down) { wd_y = y; wd_ms = now; }
-        else if ((int32_t)(now - wd_ms) > 2000) snap_release();
-        return;
-    }
-    if (s_snap_ok || !shown || SN.failed >= 3) return;
-    if ((int32_t)(now - s_snap_dirty_ms) < 400) return;             /* still changing (taps, animations) */
-    if (lv_anim_count_running()) return;
-    lv_indev_t *in = lv_indev_get_next(NULL);
-    if (in && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) return;   /* a finger is down: no highlight in the picture */
-
     uint32_t t0 = lv_tick_get();
-    lv_result_t r = LV_RESULT_INVALID;
-    if (s_snap) r = aap_snap_take(U.content, s_snap);
-    if (r != LV_RESULT_OK) {                                       /* none yet, or the page grew: (re)create */
-        if (s_snap) { lv_draw_buf_destroy(s_snap); s_snap = NULL; }
-        s_snap = aap_snap_create(U.content);
-        if (s_snap) r = aap_snap_take(U.content, s_snap);
+    int r = 0;
+    if (!s_snap_part) { aap_snap_begin(U.content); s_snap_part = 1; SN.ms = 0; }
+    while (!r && lv_tick_elaps(t0) < budget) r = aap_snap_step();
+    SN.ms += lv_tick_elaps(t0);
+    if (!r) return;
+    s_snap_part = 0;
+    if (r > 0) { s_snap_ok = 1; SN.taken++; } else { s_snap_failed = 1; SN.failed++; }
+}
+
+static int snap_wanted(void) { return s_shown && s_present && !s_snap_ok && !s_snap_failed; }
+
+void aap_ui_snap_now(void) { while (snap_wanted() && !lv_anim_count_running()) snap_work(1000); }
+
+int aap_ui_frame(uint32_t us)
+{
+    if (scroll_moving(&s_scroll)) {
+        int more = scroll_step(&s_scroll, us), y = scroll_px(&s_scroll), drew = 0;
+        if (!s_snap_on) lv_obj_scroll_to_y(U.page, y, LV_ANIM_OFF);
+        else if (y != s_fast_y) { s_fast_y = y; s_present(aap_snap_picture(), y); drew = 1; }
+        if (!more) scroll_end();
+        else if (!s_snap_on && s_live_steps < 1u) s_live_steps++;
+        else if (!s_snap_on) { aap_ui_snap_now(); scroll_begin(); }
+        return drew;
     }
-    if (r == LV_RESULT_OK) { s_snap_ok = 1; SN.taken++; }
-    else { SN.failed++; if (s_snap) { lv_draw_buf_destroy(s_snap); s_snap = NULL; } }
-    SN.last_ms = lv_tick_elaps(t0);
-    lv_mem_monitor_t m; lv_mem_monitor(&m);
-    SN.free_big = (uint32_t)m.free_biggest_size;
+    /* idle, no finger down (nothing is highlighted), nothing moving */
+    if (snap_wanted() && s_scroll.state == SCROLL_IDLE && lv_tick_elaps(s_snap_dirty_ms) >= 150u && !lv_anim_count_running())
+        snap_work(5);
+    return 0;
 }
 
 int aap_ui_snap_active(void) { return s_snap_on; }
 
-void aap_ui_snap_stats(uint32_t *taken, uint32_t *failed, uint32_t *last_ms, uint32_t *free_big)
+void aap_ui_scroll_info(int *left, int *range, int *y)
 {
-    *taken = SN.taken; *failed = SN.failed; *last_ms = SN.last_ms; *free_big = SN.free_big;
+    int moving = scroll_moving(&s_scroll);
+    *range = moving ? (int)(s_scroll.max >> 8) : page_range();
+    *y = moving ? scroll_px(&s_scroll) : page_y();
+    *left = *range - *y;
+}
+
+void aap_ui_scroll_stop(void)
+{
+    if (!scroll_moving(&s_scroll)) { s_scroll.state = SCROLL_IDLE; return; }
+    if (s_snap_on && s_fast_y != scroll_px(&s_scroll)) s_present(aap_snap_picture(), scroll_px(&s_scroll));
+    s_scroll.state = SCROLL_IDLE;
+    scroll_end();
+}
+
+void aap_ui_snap_stats(uint32_t *taken, uint32_t *failed, uint32_t *ms, uint32_t *bytes)
+{
+    *taken = SN.taken; *failed = SN.failed; *ms = SN.ms; *bytes = (uint32_t)aap_snap_picture()->used * 2u;
 }
 
 /* ------------------------------------------------------------------ build ---- */
@@ -448,25 +462,19 @@ void aap_ui_build(lv_obj_t *scr, int w, int h, const aap_ui_ops_t *ops)
     s_ops = ops; W = w; H = h; CW = w - 2 * M;
     memset(&U, 0, sizeof U);
     memset(PT, 0, sizeof PT); memset(&PM, 0, sizeof PM);
-    s_snap_ok = 0; s_snap_on = 0; s_snap_dirty_ms = 0;
+    s_snap_ok = s_snap_on = s_snap_part = s_snap_failed = s_shown = 0; s_snap_dirty_ms = 0;
+    scroll_reset(&s_scroll, 0, 0);
     memset(s_knob_init, 0, sizeof s_knob_init); memset(s_knob_on, 0, sizeof s_knob_on); s_pill_on = 0; s_pill_w = 0;
     lv_obj_set_style_bg_color(scr, lv_color_hex(C_BG), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
-    /* ---- the page (scrolls) ---- */
+    /* ---- the page; aap_scroll.h scrolls it, not LVGL ---- */
     U.page = mk(scr, 0, 0, w, h);
-    lv_obj_add_flag(U.page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(U.page, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(U.page, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(U.page, LV_OBJ_FLAG_SCROLL_ELASTIC);
     U.content = mk(U.page, 0, 0, w, 700);                      /* every widget of the page; apply() sets the height */
     lv_obj_remove_flag(U.content, LV_OBJ_FLAG_CLICKABLE);
-    U.snap = lv_image_create(U.page);                          /* the cached picture, shown only while scrolling */
-    lv_obj_set_pos(U.snap, 0, 0);
-    lv_obj_remove_flag(U.snap, LV_OBJ_FLAG_CLICKABLE);
-    set_hidden(U.snap, 1);
-    lv_obj_add_event_cb(U.page, on_scroll, LV_EVENT_SCROLL_BEGIN, NULL);
-    lv_obj_add_event_cb(U.page, on_scroll, LV_EVENT_SCROLL_END, NULL);
 
     U.title = lbl(U.content, M, 6, CW, "AirPods", F_BIG, C_TEXT, LV_TEXT_ALIGN_CENTER);
     U.model = lbl(U.content, M, 30, CW, "", F_SMALL, C_DIM, LV_TEXT_ALIGN_CENTER);
@@ -505,7 +513,7 @@ void aap_ui_build(lv_obj_t *scr, int w, int h, const aap_ui_ops_t *ops)
         lv_obj_set_style_bg_opa(U.row[i], LV_OPA_10, LV_STATE_PRESSED);
         lv_obj_add_flag(U.row[i], LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(U.row[i], on_row, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        para(U.row[i], 14, 10, CW - 14 - 62, TG[i].label, F_SMALL, C_TEXT, LV_TEXT_ALIGN_LEFT);
+        para(U.row[i], 14, TG[i].id == ID_PREF_HOME ? 19 : 10, CW - 14 - 62, TG[i].label, F_SMALL, C_TEXT, LV_TEXT_ALIGN_LEFT);
         U.track[i] = shape(U.row[i], CW - 12 - 46, (ROW_H - 28) / 2, 46, 28, 14, C_SW_OFF);
         U.knob[i] = shape(U.track[i], 2, 2, 24, 24, LV_RADIUS_CIRCLE, C_TEXT);
         U.sep[i] = shape(U.row[i], 14, ROW_H - 1, CW - 14, 1, 0, C_SEP);
@@ -648,6 +656,7 @@ static void compute(const hb_aap_state_t *t, uint32_t now, view_t *v)
     /* toggles: actual state, overridden by a tap until the AirPods echo it (or ignore it) */
     for (int i = 0; i < NTG; i++) {
         if (TG[i].id == ID_PREF_EAR) { v->tg[i] = (prefs_now() & PREF_EAR_DETECT) != 0; continue; }
+        if (TG[i].id == ID_PREF_HOME) { v->tg[i] = !(prefs_now() & PREF_HOME_HIDDEN); continue; }
         unsigned id = (unsigned)TG[i].id;
         int on = t->ctl_val[id] == 1;
         if (PT[i].want) {
@@ -780,7 +789,8 @@ static void apply(const view_t *v)
     /* settings rows this model has, stacked from the top of the box */
     int y = nc ? NC_Y + 106 : NC_Y + 2, vis = 0, last = -1;
     for (int i = 0; i < NTG; i++) {
-        int show = (f & TG[i].feat) != 0 && (TG[i].id != ID_PREF_EAR || v->con);
+        int show = TG[i].id == ID_PREF_HOME ? s_t && (s_t->prefs & PREF_HOME_SWITCH) != 0 :
+                   (f & TG[i].feat) != 0 && (TG[i].id != ID_PREF_EAR || v->con);
         set_hidden(U.row[i], !show);
         if (!show) continue;
         set_yy(U.row[i], vis * ROW_H);
@@ -832,15 +842,16 @@ void aap_ui_update(const hb_aap_state_t *t, uint32_t now_ms)
 {
     static view_t v;
     s_t = t; s_now = now_ms;
+    if (scroll_moving(&s_scroll)) return;               /* the page must not change under the picture */
     compute(t, now_ms, &v);
     if (!(s_have_last && memcmp(&v, &s_last, sizeof v) == 0)) {
         apply(&v);
         s_last = v;
         s_have_last = 1;
-        s_snap_ok = 0;                                  /* the picture is stale until redrawn */
-        s_snap_dirty_ms = now_ms;
+        s_snap_ok = s_snap_part = s_snap_failed = 0;    /* the picture is stale until redrawn */
+        s_snap_dirty_ms = lv_tick_get();
     }
-    snap_maintain(now_ms, v.state == 2);
+    s_shown = v.state == 2;
 }
 
 /* A tap changed our pending state: repaint at once instead of waiting for the next 100 ms update. */

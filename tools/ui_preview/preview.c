@@ -12,9 +12,6 @@
 static uint32_t g_now = 90000;
 static uint32_t host_ms(void) { return g_now; }
 void aap_ui_preview_notice(uint32_t until);
-int aap_ui_snap_active(void);
-int aap_ui_present_tick(void);
-void aap_ui_set_present(void (*f)(const void *, int, int, int));
 static uint8_t *g_fb; static int g_w, g_h;
 #ifdef AAP_UI_BENCH
 static uint32_t host_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000000u + t.tv_nsec / 1000u); }
@@ -59,7 +56,7 @@ static void scenario(int n)
     st.magic = HB_AAP_SHARED_MAGIC; st.abi = HB_AAP_SHARED_ABI; st.size = sizeof st;
     st.batt_l = st.batt_r = st.batt_c = -1; st.le_l = st.le_r = st.le_c = -1; st.mode_seen = -1;
     memset((void *)st.ctl_val, 0xff, sizeof st.ctl_val); memset((void *)st.ctl_val2, 0xff, sizeof st.ctl_val2);
-    st.prefs = PREF_AVAILABLE | PREF_EAR_DETECT | PREF_AUTO_CONNECT;
+    st.prefs = PREF_AVAILABLE | PREF_HOME_SWITCH | PREF_EAR_DETECT | PREF_AUTO_CONNECT;
     st.le_variant = 2; st.le_scan_rc = 0; st.le_raw = 41; st.le_adv = 5; st.le_scans = 2;
     switch (n) {
     case 0:   /* Pro 2 (USB-C), connected, noise cancellation, bud charging in case */
@@ -82,7 +79,7 @@ static void scenario(int n)
         st.cid = 5; st.rx_count = 12;
         st.batt_l = 45; st.st_l = 2; st.batt_r = 12; st.st_r = 2; st.batt_c = 100; st.st_c = 1;
         setstr(st.dev_name, sizeof st.dev_name, "Sam's AirPods"); setstr(st.dev_model, sizeof st.dev_model, "A2565");
-        st.prefs = PREF_AVAILABLE;               /* both settings the other way */
+        st.prefs = PREF_AVAILABLE | PREF_HOME_SWITCH | PREF_HOME_HIDDEN;   /* all settings the other way */
         break;
     case 3:   /* AirPods Max */
         st.cid = 5; st.rx_count = 12; st.mode_seen = 1; st.batt_l = 64; st.st_l = 2;
@@ -163,31 +160,6 @@ int main(int argc, char **argv)
         int n = 0; while (aap_ui_bench_step(host_us, host_log) && ++n < 100000) { }
     }
 #endif
-    if (getenv("FLINGTEST")) {                  /* how far does a flick carry? FLINGTEST="period_ms throw_pct" */
-        int period = 30, thr = 10; sscanf(getenv("FLINGTEST"), "%d %d", &period, &thr);
-        lv_indev_t *in = lv_indev_create();
-        lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(in, indev_cb);
-        lv_indev_set_scroll_limit(in, 10);
-        lv_timer_set_period(lv_indev_get_read_timer(in), period);
-        lv_indev_set_scroll_throw(in, (uint8_t)thr);
-        lv_obj_t *pg = lv_obj_get_child(lv_screen_active(), 0);
-        { lv_obj_t *tall = lv_obj_create(pg); lv_obj_remove_style_all(tall); lv_obj_set_pos(tall, 0, 4000); lv_obj_set_size(tall, 1, 1); lv_obj_remove_flag(tall, LV_OBJ_FLAG_CLICKABLE); }   /* a long page: no clamping at the end */
-        for (int i = 0; i < 30; i++) step(100);
-        static const int speeds[] = { 1, 2, 3 };       /* finger speed, px per 4 ms */
-        for (int k = 0; k < 3; k++) {
-            lv_obj_scroll_to_y(pg, 0, LV_ANIM_OFF); step(100);
-            int v = speeds[k], y = 420, t = 0;
-            g_px = 120; g_py = y; g_down = 1; step(period);
-            for (; t < 60; t += 4) { y -= v; if (y < 5) y = 5; g_py = y; g_now += 4; aap_ui_update(&st, g_now); lv_timer_handler(); }
-            int at_release = (int)lv_obj_get_scroll_y(pg);
-            g_down = 0; int end_t = 0;
-            for (int i = 0; i < 1500; i++) { step(2); end_t += 2; if (!lv_indev_get_scroll_obj(in)) break; }
-            printf("period %2d ms, throw %2d%%: finger %d px/4ms -> at release %d px, flings on to %d px (%d more) in %d ms\n",
-                   period, thr, v, at_release, (int)lv_obj_get_scroll_y(pg), (int)lv_obj_get_scroll_y(pg) - at_release, end_t);
-        }
-        return 0;
-    }
     if (getenv("ANIMTEST")) {                   /* what does a mode switch (the sliding pill) redraw, frame by frame? */
         for (int i = 0; i < 30; i++) step(100);
         printf("mode now %d; switching to Transparency (3)\n", (int)st.mode_seen);
@@ -195,55 +167,6 @@ int main(int argc, char **argv)
         g_flush_log = 1;
         for (int f = 0; f < 24; f++) { printf("  frame %d\n", f); step(8); }
         g_flush_log = 0;
-        return 0;
-    }
-    if (getenv("EDGETEST")) {                   /* drag past the top and past the bottom: is there any overscroll / bounce? */
-        lv_indev_t *in = lv_indev_create();
-        lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(in, indev_cb);
-        lv_indev_set_scroll_limit(in, 10);
-        lv_obj_t *pg = lv_obj_get_child(lv_screen_active(), 0);
-        for (int i = 0; i < 30; i++) step(100);
-        printf("top: drag DOWN 200 px at the top\n");
-        g_px = 120; g_py = 150; g_down = 1; step(30);
-        for (int y = 150; y <= 350; y += 10) { g_py = y; step(30); printf("  y=%d page %d screen %d\n", y, (int)lv_obj_get_scroll_y(pg), (int)lv_obj_get_scroll_y(lv_screen_active())); }
-        g_down = 0; for (int i = 0; i < 40; i++) { step(30); if (i % 8 == 0) printf("  settle page %d screen %d\n", (int)lv_obj_get_scroll_y(pg), (int)lv_obj_get_scroll_y(lv_screen_active())); }
-        return 0;
-    }
-    if (getenv("SCROLLTEST")) {                 /* drag the page with a simulated finger: the cache must swap in and out cleanly */
-        extern void aap_ui_snap_stats(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
-        lv_indev_t *in = lv_indev_create();
-        lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(in, indev_cb);
-        lv_indev_set_scroll_limit(in, 10);
-        lv_obj_t *pg = lv_obj_get_child(lv_screen_active(), 0);
-        int fast = getenv("FASTPATH") != NULL;
-        if (fast) aap_ui_set_present(aap_present565);
-        printf("path: %s\n", fast ? "direct present (device)" : "image swap");
-        for (int i = 0; i < 30; i++) step(100);            /* idle: the picture gets drawn after ~400 ms */
-        uint32_t tk, fl, ms, fb; aap_ui_snap_stats(&tk, &fl, &ms, &fb);
-        printf("snapshots taken %u failed %u last %u ms, biggest free block %u\n", tk, fl, ms, fb);
-        g_px = 120; g_py = 400; g_down = 1; step(30);
-        for (int y = 400; y >= 250; y -= 10) { g_py = y; step(30); if (fast) aap_ui_present_tick(); }
-        step(30); if (fast) aap_ui_present_tick();
-        printf("during the drag: snapshot on screen = %d, scroll_y = %d\n", aap_ui_snap_active(), (int)lv_obj_get_scroll_y(pg));
-        dump(argv[1], "A");                                 /* a frame drawn from the picture */
-        uint8_t *a = malloc((size_t)g_w * g_h * 4); memcpy(a, g_fb, (size_t)g_w * g_h * 4);
-        if (fast) {                                         /* LVGL must not draw while the picture is presented */
-            for (int i = 0; i < 5; i++) step(30);
-            printf("LVGL left the presented frame alone: %s\n", memcmp(a, g_fb, (size_t)g_w * g_h * 4) == 0 ? "yes" : "NO");
-        }
-        lv_obj_send_event(pg, LV_EVENT_SCROLL_END, NULL);   /* swap back to the live page at the same scroll position */
-        step(30);
-        printf("after the swap: snapshot on screen = %d, scroll_y = %d\n", aap_ui_snap_active(), (int)lv_obj_get_scroll_y(pg));
-        int diff = 0, big = 0, maxd = 0;
-        for (int i = 0; i < g_w * g_h; i++)
-            for (int c = 0; c < 3; c++) { int d = abs((int)a[i * 4 + c] - (int)g_fb[i * 4 + c]); if (d) { diff++; if (d > 12) big++; if (d > maxd) maxd = d; } }
-        printf("picture vs live at the same scroll: %d channel values differ, %d by more than 12, largest %d\n", diff, big, maxd);
-        dump(argv[1], "B");                                 /* the live page, same scroll */
-        g_down = 0;
-        for (int i = 0; i < 80; i++) step(30);              /* release, let any fling finish */
-        printf("after the fling: snapshot on screen = %d, scroll_y = %d\n", aap_ui_snap_active(), (int)lv_obj_get_scroll_y(pg));
         return 0;
     }
     lv_obj_t *root = lv_obj_get_child(lv_screen_active(), 0);

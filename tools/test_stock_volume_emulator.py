@@ -211,6 +211,25 @@ class StockVolumeTests(unittest.TestCase):
         m.call("stock_volume_sync_poll")
         self.assertEqual(m.calls, [])
 
+    def test_slider_follows_a_swipe_along_the_stem(self):
+        m = Machine()
+        self.assertEqual(m.call("stock_volume_sync_init", 1), 1)
+        self.assertEqual(m.call("stock_volume_sync_wait"), 100)
+        poll, seen = m.now, []
+        for step in range(20):                              # a new volume every 40 ms: never 50 ms of quiet
+            m.event(40 + step)
+            for _ in range(8):
+                if m.now >= poll:
+                    m.call("stock_volume_sync_poll")
+                    poll = m.now + m.call("stock_volume_sync_wait")
+                seen += [m.now - 100] * len(m.calls)
+                m.calls.clear()
+                m.now += 5
+        self.assertLessEqual(seen[0], 80)
+        self.assertLessEqual(max(b - a for a, b in zip(seen, seen[1:])), 100)
+        m.now += 2000
+        self.assertEqual(m.call("stock_volume_sync_wait"), 100)
+
     def test_remote_route_guard_is_confined_to_applying_task(self):
         m = Machine()
         m.word(m.addr("s_stock_apply_task"), m.TASK)

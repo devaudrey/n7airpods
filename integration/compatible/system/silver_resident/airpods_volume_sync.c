@@ -73,7 +73,6 @@ static volatile uint32_t s_last_sent_peer1;
 static volatile uint32_t s_set_inflight;
 static volatile uint32_t s_set_inflight_cid;
 static volatile uint32_t s_set_inflight_label;
-static volatile uint32_t s_set_inflight_volume;
 static volatile uint32_t s_set_inflight_ms;
 static volatile uint32_t s_half_connect_enabled;
 static volatile uint32_t s_half_connect_state;
@@ -95,11 +94,28 @@ static volatile uint32_t s_stock_generation;
 static volatile uint32_t s_stock_event_generation;
 static volatile uint32_t s_stock_apply_task;
 static volatile uint32_t s_stock_rejected_route;
-static uint32_t s_stock_consumed;
+static volatile uint32_t s_stock_first_ms;  /* when the oldest change not applied yet arrived */
+static volatile uint32_t s_stock_consumed;
 static volatile uint32_t s_over_limit;      /* the AirPods are louder than the volume limit allows */
 static volatile uint32_t s_first_volume;    /* 0x100 | the AirPods' volume as they connected, until applied */
+static volatile uint32_t s_first_ms;        /* when they last reported it */
 static uint32_t s_limit_ms;
+static uint32_t s_started;                  /* their volume was looked at since music began to play through them */
+static volatile uint32_t s_early;           /* 0x10000 | the volume set on the iPod before audio moved to them */
+static volatile uint32_t s_early_ms;
+static volatile uint32_t s_idle_ms;         /* since when the volume of another output is set, 0 = it is not */
+static volatile uint32_t s_idle_volume;
+static volatile uint32_t s_route_ms;        /* since when audio goes to Bluetooth, 0 = it does not */
+static volatile uint32_t s_seen_volume;     /* the iPod's volume then, or after the last change */
+static volatile uint32_t s_unsent;          /* changed on the iPod while the AirPods could not take it yet */
 
+#define STOCK_HOLD_MS   50u     /* a change waits this long, so that a disconnect or a change on the iPod can cancel it */
+#define ROUTE_SETTLE_MS 150u    /* the firmware sets the volume itself, several times, as audio moves to Bluetooth */
+#define CONNECT_MS      3000u   /* in recordings audio moves up to 1.4 s after the AirPods report their volume */
+#define SET_TIMEOUT_MS  1000u   /* no answer to a volume by then: send the newest one */
+
+static void send_volume_request(void);
+static void schedule_send(void);
 static void half_connect_poll(void);
 static void limit_poll(void);
 
@@ -217,7 +233,7 @@ static int airpods_output(void *manager)
 {
     unsigned cid;
     uint8_t peer[6];
-    return VOLMGR_ROUTE(manager) == BT_AUDIO_ROUTE && hb_aap_avrcp_find_peer(&cid, peer);
+    return VOLMGR_ROUTE(manager) == BT_AUDIO_ROUTE && hb_aap_volume_peer(&cid, peer);
 }
 
 /* Settings > Volume Limit calls this when it opens and for every step of its slider. On Bluetooth the firmware
@@ -277,7 +293,10 @@ void stock_volume_sync_record(const uint32_t *frame)
         frame[12] < 0x08000000u || frame[12] > 0x0c000000u - 18u)
         return;
     if (frame[9] == AVRCP_VOLUME_LOG_INTERIM) {     /* as the AirPods connect, and after every change */
-        if (frame[10] <= 127u) __atomic_store_n(&s_first_volume, 0x100u | frame[10], __ATOMIC_RELEASE);
+        if (frame[10] <= 127u) {
+            __atomic_store_n(&s_first_ms, hb_time_uptime_ms(), __ATOMIC_RELAXED);
+            __atomic_store_n(&s_first_volume, 0x100u | frame[10], __ATOMIC_RELEASE);
+        }
         return;
     }
     /* Sample before looking up the channel. A disconnect or a local change
@@ -285,9 +304,10 @@ void stock_volume_sync_record(const uint32_t *frame)
     uint32_t generation = __atomic_load_n(&s_stock_generation, __ATOMIC_ACQUIRE);
     if (!stock_volume_event((const char *)(uintptr_t)frame[9],
                             (const char *)(uintptr_t)frame[12], frame[10], peer) ||
-        !hb_aap_avrcp_find_peer(&cid, current_peer) ||
+        !hb_aap_volume_peer(&cid, current_peer) ||
         memcmp(peer, current_peer, sizeof peer))
         return;
+    __atomic_store_n(&s_unsent, 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE)) {
         /* The stem's volume is newer than any Nano value or halfway request still waiting. */
         if (__atomic_load_n(&s_half_connect_state, __ATOMIC_ACQUIRE) != HALF_IDLE)
@@ -300,13 +320,16 @@ void stock_volume_sync_record(const uint32_t *frame)
         hb_trace_log("AVSTKERR", 4u, 0);
         return;
     }
+    uint32_t now = hb_time_uptime_ms();
+    if (__atomic_load_n(&s_stock_version, __ATOMIC_RELAXED) == s_stock_consumed)
+        __atomic_store_n(&s_stock_first_ms, now, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_stock_version, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&s_stock_peer0, bytes_word(peer), __ATOMIC_RELAXED);
     __atomic_store_n(&s_stock_peer1, (uint32_t)peer[4] | ((uint32_t)peer[5] << 8),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&s_stock_cid, cid, __ATOMIC_RELAXED);
     __atomic_store_n(&s_stock_volume, frame[10], __ATOMIC_RELAXED);
-    __atomic_store_n(&s_stock_received_ms, hb_time_uptime_ms(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_stock_received_ms, now, __ATOMIC_RELAXED);
     __atomic_store_n(&s_stock_event_generation, generation, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_stock_version, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_stock_write_lock, 0u, __ATOMIC_RELEASE);
@@ -336,8 +359,102 @@ static int apply_from_airpods(void *manager, uint32_t target, uint32_t task)
     ((volmgr_set_fn)vtable[0x74u / 4u])(manager, target, 1u);
     __atomic_sub_fetch(&s_remote_apply_depth, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_stock_apply_task, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_seen_volume, volume_current(manager), __ATOMIC_RELAXED);
     return __atomic_load_n(&s_stock_rejected_route, __ATOMIC_ACQUIRE) == 0xffffffffu &&
            volume_current(manager) == target;
+}
+
+/* A volume the AirPods did not answer blocks the next one. Without this it stayed that way until the volume was
+ * changed again. The touch path never gets here. */
+static void retry_poll(void)
+{
+    if (__atomic_load_n(&s_active, __ATOMIC_ACQUIRE) && __atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE) &&
+        (__atomic_load_n(&s_request_flags, __ATOMIC_ACQUIRE) & VOLUME_REQUEST_SET) &&
+        __atomic_load_n(&s_set_inflight, __ATOMIC_ACQUIRE) == 1u &&
+        (uint32_t)(hb_time_uptime_ms() - __atomic_load_n(&s_set_inflight_ms, __ATOMIC_RELAXED)) > SET_TIMEOUT_MS)
+        send_volume_request();
+}
+
+/* The volume of another output was set. As audio leaves Bluetooth the firmware does that itself: not a change. */
+static void early_set(uint32_t volume)
+{
+    uint32_t now = hb_time_uptime_ms(), since = 0u;
+    int changed = __atomic_exchange_n(&s_idle_volume, volume, __ATOMIC_ACQ_REL) != volume;
+    if (__atomic_compare_exchange_n(&s_idle_ms, &since, now | 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+        !changed || (int32_t)(now - since) < (int32_t)ROUTE_SETTLE_MS)
+        return;
+    __atomic_store_n(&s_early_ms, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_early, 0x10000u | volume, __ATOMIC_RELEASE);
+}
+
+/* The firmware keeps a volume for each output, so turning the iPod down after pressing play, but before audio had
+ * moved to the AirPods, changed nothing there and the music began loud. Only ever makes them quieter. */
+static void apply_early(void *manager)
+{
+    uint32_t early = __atomic_exchange_n(&s_early, 0u, __ATOMIC_ACQ_REL);
+    uint32_t first = __atomic_load_n(&s_first_volume, __ATOMIC_ACQUIRE);
+    uint32_t limit = volume_limit(manager), task = btlog_avrcp_current_task();
+    unsigned cid;
+    uint8_t peer[6];
+    if (!early || !limit || !task || !__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s_half_connect_enabled, __ATOMIC_ACQUIRE) ||
+        hb_time_uptime_ms() - __atomic_load_n(&s_early_ms, __ATOMIC_RELAXED) > CONNECT_MS ||
+        !hb_aap_volume_peer(&cid, peer) || !hb_aap_playing_here())
+        return;
+    early &= 0xffffu;
+    if (early > limit) early = limit;
+    uint8_t now = first ? (uint8_t)(first & 0x7fu) : avrcp_volume_limited(volume_current(manager), limit);
+    if (avrcp_volume_limited(early, limit) >= now) return;
+    hb_trace_log("AVEARLY", early, now);
+    if (!apply_from_airpods(manager, early, task)) return;
+    __atomic_store_n(&s_first_volume, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_last_sent_valid, 0u, __ATOMIC_RELEASE);
+    schedule_send();
+}
+
+/* Notices audio moving to and from Bluetooth, and sends a volume that had to wait for the AirPods. */
+static void route_poll(void)
+{
+    void *manager = volume_manager();
+    if (!manager || VOLMGR_ROUTE(manager) != BT_AUDIO_ROUTE) {
+        if (!__atomic_exchange_n(&s_route_ms, 0u, __ATOMIC_ACQ_REL)) return;
+        __atomic_store_n(&s_unsent, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_last_sent_valid, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!__atomic_load_n(&s_route_ms, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_seen_volume, volume_current(manager), __ATOMIC_RELAXED);
+        __atomic_store_n(&s_route_ms, hb_time_uptime_ms() | 1u, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&s_early, __ATOMIC_ACQUIRE)) apply_early(manager);
+    unsigned cid;
+    uint8_t peer[6];
+    if (__atomic_load_n(&s_unsent, __ATOMIC_ACQUIRE) && hb_aap_volume_peer(&cid, peer) &&
+        __atomic_exchange_n(&s_unsent, 0u, __ATOMIC_ACQ_REL))
+        schedule_send();
+}
+
+/* Tells a change made on the iPod from the volume the firmware sets as audio moves to Bluetooth. The latter must not
+ * reach the AirPods: they keep their own (see AVFIRST). */
+static int changed_by_user(void *manager)
+{
+    uint32_t now = hb_time_uptime_ms(), since = 0u, volume = volume_current(manager);
+    int changed = __atomic_exchange_n(&s_seen_volume, volume, __ATOMIC_ACQ_REL) != volume;
+    if (!__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE)) return 1;
+    /* The firmware's own setting usually comes before the next poll: count from it. */
+    if (__atomic_compare_exchange_n(&s_route_ms, &since, now | 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    return changed && (int32_t)(now - since) >= (int32_t)ROUTE_SETTLE_MS;
+}
+
+/* How long the polling task may sleep: shorter while a volume swipe is going on, and as the AirPods connect.
+ * Sound starts about 150 ms after audio moves to them, and their volume has to be right by then. */
+uint32_t stock_volume_sync_wait(void)
+{
+    uint32_t now = hb_time_uptime_ms();
+    if (__atomic_load_n(&s_stock_version, __ATOMIC_ACQUIRE) &&
+        now - __atomic_load_n(&s_stock_received_ms, __ATOMIC_RELAXED) < 1500u) return 20u;
+    return !s_started && __atomic_load_n(&s_first_volume, __ATOMIC_ACQUIRE) &&
+           now - __atomic_load_n(&s_first_ms, __ATOMIC_RELAXED) < CONNECT_MS ? 20u : 100u;
 }
 
 void stock_volume_sync_poll(void)
@@ -345,7 +462,9 @@ void stock_volume_sync_poll(void)
     hb_aap_auto_poll();
     hb_aap_handoff_wake();
     half_connect_poll();
+    route_poll();
     limit_poll();
+    retry_poll();
     if (!__atomic_load_n(&s_stock_active, __ATOMIC_ACQUIRE)) return;
     uint32_t version = __atomic_load_n(&s_stock_version, __ATOMIC_ACQUIRE);
     if (!version || (version & 1u) || version == s_stock_consumed) return;
@@ -364,13 +483,15 @@ void stock_volume_sync_poll(void)
     }
     uint8_t peer[6];
     unsigned cid;
-    if (!hb_aap_avrcp_find_peer(&cid, peer) || cid != recorded_cid ||
+    if (!hb_aap_volume_peer(&cid, peer) || cid != recorded_cid ||
         bytes_word(peer) != peer0 || ((uint32_t)peer[4] | ((uint32_t)peer[5] << 8)) != peer1) {
         s_stock_consumed = version;
         hb_trace_log("AVSTKERR", 6u, 0);
         return;
     }
-    if (age < 50u) return;
+    /* Counted from the first change still waiting: a swipe along the stem sends the next one before this is over,
+     * and would otherwise keep the slider still until it ends. */
+    if (hb_time_uptime_ms() - __atomic_load_n(&s_stock_first_ms, __ATOMIC_RELAXED) < STOCK_HOLD_MS) return;
     s_stock_consumed = version;
     __atomic_store_n(&s_last_sent_valid, 0u, __ATOMIC_RELEASE);
     void *manager = volume_manager();
@@ -395,7 +516,6 @@ void stock_volume_sync_poll(void)
     hb_trace_log("AVSTKVOL", (volume << 24) | target, age);
 }
 
-static void schedule_send(void);
 static void schedule_register(void);
 static void schedule_capabilities(void);
 static void queue_dispatch(void);
@@ -506,7 +626,7 @@ static void send_callback(void *arg)
             peer_error = 1u;
         } else if (__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE)) {
             unsigned found_cid;
-            if (!hb_aap_avrcp_find_peer(&found_cid, matched_peer))
+            if (!hb_aap_volume_peer(&found_cid, matched_peer))
                 peer_error = 2u;
             else if (cid != (uint32_t)found_cid) {
                 peer_error = 3u;
@@ -613,7 +733,7 @@ static void send_callback(void *arg)
                             int stale = expected == 1u &&
                                 (uint32_t)(hb_time_uptime_ms() -
                                     __atomic_load_n(&s_set_inflight_ms, __ATOMIC_RELAXED)) >
-                                    2000u &&
+                                    SET_TIMEOUT_MS &&
                                 __atomic_compare_exchange_n(&s_set_inflight, &expected, 2u, 0,
                                                             __ATOMIC_ACQ_REL,
                                                             __ATOMIC_RELAXED);
@@ -640,7 +760,6 @@ static void send_callback(void *arg)
                         if (outbound) {
                             __atomic_store_n(&s_set_inflight_cid, cid, __ATOMIC_RELAXED);
                             __atomic_store_n(&s_set_inflight_label, label, __ATOMIC_RELAXED);
-                            __atomic_store_n(&s_set_inflight_volume, absolute, __ATOMIC_RELAXED);
                             __atomic_store_n(&s_half_connect_inflight,
                                              volume == VOLUME_HALF_REQUEST, __ATOMIC_RELAXED);
                             __atomic_store_n(&s_set_inflight_ms, hb_time_uptime_ms(),
@@ -740,15 +859,23 @@ static void schedule_send(void)
         hb_trace_log("AVSYNCER", 3u, 0);
         return;
     }
-    if (__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&s_peer_valid, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&s_outbound_only, __ATOMIC_ACQUIRE)) {
         unsigned cid;
-        uint8_t peer[6];
-        if (!hb_aap_avrcp_find_peer(&cid, peer)) {
+        uint32_t stored_cid;
+        uint8_t peer[6], stored[6];
+        if (!hb_aap_volume_peer(&cid, peer)) {
+            __atomic_store_n(&s_unsent, 1u, __ATOMIC_RELEASE);
             hb_trace_log("AVSYNCER", 1u, 0);
             return;
         }
-        if (!peer_store(cid, peer)) return;
+        /* A link that ended before its control channel opened leaves its peer behind. */
+        if (!peer_load(&stored_cid, stored) || stored_cid != cid || memcmp(stored, peer, sizeof peer)) {
+            if (!peer_store(cid, peer)) return;
+            __atomic_store_n(&s_last_sent_valid, 0u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&s_set_inflight, __ATOMIC_ACQUIRE) == 1u &&
+                __atomic_load_n(&s_set_inflight_cid, __ATOMIC_RELAXED) != cid)
+                __atomic_store_n(&s_set_inflight, 0u, __ATOMIC_RELEASE);
+        }
     }
     schedule_volume(volume_current(manager));
 }
@@ -812,7 +939,11 @@ static void limit_poll(void)
 {
     uint32_t now = hb_time_uptime_ms();
     uint32_t over = __atomic_load_n(&s_over_limit, __ATOMIC_ACQUIRE);
-    if (!over && now - s_limit_ms < LIMIT_CHECK_MS) return;
+    int here = hb_aap_playing_here();
+    if (!here) s_started = 0u;
+    /* At once as music starts to play through them, when they have said how loud they are. */
+    int starts = here && !s_started && __atomic_load_n(&s_first_volume, __ATOMIC_ACQUIRE);
+    if (!over && !starts && now - s_limit_ms < LIMIT_CHECK_MS) return;
     s_limit_ms = now;
     void *manager = volume_manager();
     if (!manager || !airpods_output(manager)) return;
@@ -820,8 +951,9 @@ static void limit_poll(void)
     if (!limit) return;
     /* The firmware forgets the limit when audio moves to Bluetooth; Settings shows this copy. */
     if (VOLMGR_LIMIT(manager) > limit) VOLMGR_LIMIT(manager) = limit;
-    if (!hb_aap_playing_here()) return;
+    if (!here) return;
     uint32_t first = __atomic_exchange_n(&s_first_volume, 0u, __ATOMIC_ACQ_REL);
+    if (first) s_started = 1u;
     uint32_t task = btlog_avrcp_current_task();
     if (first && (first & 0x7fu) > avrcp_volume_cap(limit)) over = 1u;
     else if (first && !over && task && __atomic_load_n(&s_stock_active, __ATOMIC_ACQUIRE) &&
@@ -854,7 +986,7 @@ uint32_t stock_volume_sync_limit(void *manager, uint32_t route, uint32_t volume)
     unsigned cid;
     uint8_t peer[6];
     if (route != BT_AUDIO_ROUTE || !manager || manager != volume_manager() ||
-        !hb_aap_avrcp_find_peer(&cid, peer))
+        !hb_aap_volume_peer(&cid, peer))
         return volume;
     uint32_t limit = volume_limit(manager);
     return limit && volume > limit ? limit : volume;
@@ -935,12 +1067,17 @@ int aap_volume_sync_init(int earpods_volume_hooked)
 
 void aap_volume_sync_local_set(void *manager, uint32_t route)
 {
+    if (route != BT_AUDIO_ROUTE) {
+        if (manager && manager == volume_manager()) early_set(volume_current(manager));
+        return;
+    }
+    __atomic_store_n(&s_idle_ms, 0u, __ATOMIC_RELEASE);
     if (!__atomic_load_n(&s_active, __ATOMIC_ACQUIRE) ||
         !avrcp_volume_should_propagate(
             __atomic_load_n(&s_remote_apply_depth, __ATOMIC_ACQUIRE), route,
             __atomic_load_n(&s_stock_apply_task, __ATOMIC_ACQUIRE),
             btlog_avrcp_current_task()) ||
-        !manager || manager != volume_manager())
+        !manager || manager != volume_manager() || !changed_by_user(manager))
         return;
     __atomic_add_fetch(&s_local_generation, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_first_volume, 0u, __ATOMIC_RELEASE);        /* the iPod's own volume is newer */
@@ -1026,7 +1163,6 @@ void aap_volume_sync_set_response(uint32_t cid,
         !avrcp_absolute_volume_response_matches(
             __atomic_load_n(&s_set_inflight_cid, __ATOMIC_RELAXED),
             (uint8_t)__atomic_load_n(&s_set_inflight_label, __ATOMIC_RELAXED),
-            (uint8_t)__atomic_load_n(&s_set_inflight_volume, __ATOMIC_RELAXED),
             cid, response))
         return;
     uint32_t expected = 1u;

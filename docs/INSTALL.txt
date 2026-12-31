@@ -1,4 +1,4 @@
-AirPods 1.1.4 for iPod nano 7G running firmware 1.1.2 and NanoApps 31946cd
+AirPods 1.1.5 for iPod nano 7G running firmware 1.1.2 and NanoApps 31946cd
 Experimental. The Set Up step has been tested on a computer, not yet on an
 iPod. Back up Library/resident.hbapp to your computer first.
 Apple retains copyright in the product images and icon artwork.
@@ -7,7 +7,8 @@ Apple retains copyright in the product images and icon artwork.
    Apps folder. Do not replace the iPod's whole Apps folder.
 2. Eject safely and disconnect. Open AirPods on the iPod and tap Set Up.
 3. Hold Sleep/Wake and Home until the Apple logo appears.
-4. Connect your AirPods and open AirPods.
+4. Connect your AirPods and open AirPods, or swipe down from the top edge
+   of the screen. Swipe up from the bottom edge to close it again.
 
 Setup adds AirPods support to the NanoApps you have. Themer, Layouts and
 other additions stay. It takes a few seconds; keep the iPod turned on. The

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "avrcp_volume.h"
 
+int hb_aap_volume_peer(unsigned *cid, uint8_t peer[6]);      /* aap_transport.c */
 void aap_volume_sync_receiver_context(uint32_t receive_task);
 void aap_volume_sync_set_response(uint32_t cid,
                                   const avrcp_absolute_volume_response_t *response);

@@ -45,4 +45,13 @@ cc -std=c11 -Wall -Wextra -I integration/compatible/system/silver_resident \
    -o "$T/auto" tools/test_aap_auto.c
 "$T/auto"
 
+echo "== The panel's gestures"
+cc -std=c11 -Wall -Wextra -I integration/compatible/system/silver_resident -I app/aap_ctl \
+   -o "$T/panel" tools/test_aap_panel.c
+"$T/panel"
+
+echo "== Scrolling the page"
+cc -std=c11 -Wall -Wextra -I app/aap_ctl -o "$T/scroll" tools/test_aap_scroll.c -lm
+"$T/scroll"
+
 echo "all host tests passed"
